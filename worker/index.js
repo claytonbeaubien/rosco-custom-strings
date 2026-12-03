@@ -24,6 +24,15 @@
  * Response: { invoice_url: string, draft_order_id: number }
  *           or { error: string, detail?: string } on failure.
  *
+ * --- EverTune plan to job (/evertune-to-job) ---
+ * Called by the Rosco EverTune Routing Tool (rosco-evertune-tool on GitHub
+ * Pages) in job mode. Writes the measurements, router settings, a plain-text
+ * plan and the tool link onto the Guitar Job, so the record keeps the numbers
+ * even if the tool is ever unreachable.
+ * Request:  { job: "recXXXX", et: {...} }   (see handleEverTuneToJob)
+ * Response: { ok: true, job_name: string }
+ *           or { error: string, detail?: string } on failure.
+ *
  * --- Airtable add-to-job (/add-to-job) ---
  * Request:  { job: "recXXXX", pack: {...} }   (see handleAddToJob)
  * Response: { ok: true, job_name: string, linked: number }
@@ -55,13 +64,17 @@ const SHOPIFY_API_VERSION = '2026-04';
 // eslint-disable-next-line no-unused-vars
 const CUSTOM_PACK_VARIANT_ID = 51857357439272;
 
-// Anthropic model. Sonnet 4.5 - significantly sharper than Haiku on niche
+// Anthropic model. Sonnet 5.5 (was Sonnet 4.5 until Anthropic retired it on
+// 2026-11-30, after which every lookup 404'd and showed "Lookup hiccup").
+// Model IDs get retired: if lookups all fail at once, check
+// https://platform.claude.com/docs/en/about-claude/model-deprecations first.
+// Sonnet is significantly sharper than Haiku on niche
 // instrument questions (e.g. recognizing a Fender Jazz Bass as a 34" long-
 // scale bass, not a guitar). Combined with the web_search tool below, Sonnet
 // can also handle boutique brands and rare models it doesn't know from
 // training (Sago, Strandberg, Aristides, etc.). Per-lookup cost is still
 // under a cent for common instruments; ~1-3 cents when web search is used.
-const MODEL = 'claude-sonnet-4-5-20250929';
+const MODEL = 'claude-sonnet-5-5';
 
 const SYSTEM_PROMPT = `You are a guitar and bass specification lookup tool. You ONLY answer questions about guitar/bass scale lengths.
 
@@ -136,6 +149,9 @@ export default {
     }
     if (path === '/add-to-job') {
       return handleAddToJob(request, env, origin);
+    }
+    if (path === '/evertune-to-job') {
+      return handleEverTuneToJob(request, env, origin);
     }
     if (path === '/') {
       return handleScaleLookup(request, env, origin);
@@ -219,6 +235,9 @@ async function handleScaleLookup(request, env, origin) {
     });
 
     if (!apiRes.ok) {
+      // Log the real reason (retired model, bad key, no credit) so it shows
+      // in `wrangler tail` / Cloudflare logs instead of being swallowed.
+      console.error('Anthropic error', apiRes.status, (await apiRes.text()).slice(0, 500));
       return jsonResponse(
         { scale_length: null, note: 'Lookup hiccup - try again or pick manually.' },
         200,
@@ -904,6 +923,84 @@ async function handleAddToJob(request, env, origin) {
 
   const jobName = (jobRec && jobRec.fields && jobRec.fields['Job #']) || '';
   return jsonResponse({ ok: true, job_name: jobName, linked: linkIds.length }, 200, origin);
+}
+
+// ---- EverTune routing plan to an Airtable Guitar Job (/evertune-to-job) ----
+// Field IDs on Guitar Jobs (tblk4CXNS4cRWmwJw). Inputs the old calculator used are
+// overwritten with the tool's values; the ET fields are the tool's results.
+const ET_F = {
+  body:      'fldZGkp980fKYOE0X',  // Body Thickness (mm)
+  height:    'fld6h1M1GVoaEU3Re',  // String Height at Bridge (mm)
+  action:    'fldgwScw0HQBNulwt',  // Reference Action @12th (mm)
+  topRiser:  'fldcp7vpYEwpIPLo2',  // Top Riser (mm)
+  rearRiser: 'fldNCxSY3JzX3NrvK',  // Rear Riser (mm)  (back cover riser)
+  spacing:   'fldsrmsrXkpAplabW',  // String Spacing E-e (mm)
+  bezel:     'fldh5RKRFPF5xC0bE',  // Pickup Bezel Distance (mm)
+  recess:    'fldZDdWokro8lHTve',  // ET Footplate Recess (mm)
+  shim:      'fldm6522RlEVuIVIM',  // ET Footplate Shim (mm)
+  top2:      'flduxXlGHlnYEHFfG',  // ET TOP 2 Depth (mm)
+  bot2L:     'fldBj4IfgqlrJvMQ9',  // ET BOT 2 Large (mm)
+  bot3:      'fldGgUzpfcVRMED9Z',  // ET BOT 3 (mm)
+  bot4:      'fldcQTGyVaFtrzGU5',  // ET BOT 4 (mm)
+  model:     'fld6r0EYOKMG012xL',  // EverTune Bridge Model (single select)
+  colour:    'fldnZOQ9PPEdZucg5',  // EverTune Bridge Color (single select)
+  plan:      'fldHVKeL3w0aGlMuF',  // EverTune Route Plan (long text)
+  link:      'fldmeg2FPatm5WEaz',  // EverTune Tool Link (url)
+  saved:     'fldV162IdolygdC8F',  // EverTune Plan Saved (date/time)
+};
+// Existing select options only, so a bad request can never add options to the base.
+const ET_MODELS  = ['F6', 'T (Right)', 'T (Left)', 'G (Short)', 'G (Long)', 'F7', 'F8'];
+const ET_COLOURS = ['Chrome', 'Black', 'Gold', 'Nickel', 'Brushed Nickel', 'Antique Black', 'Black Nickel'];
+const ET_TOOL_URL = 'https://claytonbeaubien.github.io/rosco-evertune-tool/';
+// Sane ranges in mm; anything else is rejected rather than written.
+const ET_RANGE = {
+  body: [20, 80], height: [0, 30], action: [0, 6], topRiser: [0, 12], rearRiser: [0, 20],
+  spacing: [20, 110], bezel: [0, 100], recess: [0, 30], shim: [0, 20],
+  top2: [0, 60], bot2L: [-30, 80], bot3: [-30, 80], bot4: [-30, 80],
+};
+
+async function handleEverTuneToJob(request, env, origin) {
+  let body;
+  try { body = await request.json(); } catch { return jsonResponse({ error: 'Invalid request body.' }, 400, origin); }
+  const job = String(body.job || '');
+  const et = body.et;
+  if (!/^rec[A-Za-z0-9]{14}$/.test(job)) return jsonResponse({ error: 'Bad job id.' }, 400, origin);
+  if (!et || typeof et !== 'object') return jsonResponse({ error: 'No plan.' }, 400, origin);
+  if (!env.AIRTABLE_TOKEN) return jsonResponse({ error: 'Worker missing AIRTABLE_TOKEN.' }, 500, origin);
+
+  const fields = {};
+  for (const [k, [lo, hi]] of Object.entries(ET_RANGE)) {
+    const v = et[k];
+    if (v === null || v === undefined || v === '') { fields[ET_F[k]] = null; continue; }   // blank clears (e.g. BOT 4 on a T or G)
+    const n = Number(v);
+    if (!Number.isFinite(n) || n < lo || n > hi) return jsonResponse({ error: `Out of range: ${k}.` }, 400, origin);
+    fields[ET_F[k]] = Math.round(n * 100) / 100;
+  }
+  if (!fields[ET_F.body] || fields[ET_F.height] === null) return jsonResponse({ error: 'Body thickness and string height are required.' }, 400, origin);
+  if (et.model != null) {
+    if (!ET_MODELS.includes(et.model)) return jsonResponse({ error: 'Unknown bridge model.' }, 400, origin);
+    fields[ET_F.model] = et.model;
+  }
+  if (et.colour != null) {
+    if (!ET_COLOURS.includes(et.colour)) return jsonResponse({ error: 'Unknown bridge colour.' }, 400, origin);
+    fields[ET_F.colour] = et.colour;
+  }
+  if (typeof et.plan === 'string') fields[ET_F.plan] = et.plan.slice(0, 20000);
+  if (typeof et.link === 'string' && et.link.startsWith(ET_TOOL_URL) && et.link.length < 4000) fields[ET_F.link] = et.link;
+  fields[ET_F.saved] = new Date().toISOString();
+
+  const atHeaders = { Authorization: `Bearer ${env.AIRTABLE_TOKEN}`, 'Content-Type': 'application/json' };
+  let jobRec;
+  try {
+    const r = await fetch(`https://api.airtable.com/v0/${AT_BASE}/${AT_JOBS}/${job}`, {
+      method: 'PATCH', headers: atHeaders, body: JSON.stringify({ fields }),
+    });
+    if (!r.ok) return jsonResponse({ error: 'Airtable write failed.', detail: (await r.text()).slice(0, 300) }, 502, origin);
+    jobRec = await r.json();
+  } catch (e) { return jsonResponse({ error: 'Airtable error.', detail: String(e).slice(0, 200) }, 502, origin); }
+
+  const jobName = (jobRec && jobRec.fields && jobRec.fields['Job #']) || '';
+  return jsonResponse({ ok: true, job_name: jobName }, 200, origin);
 }
 
 // ---- weight estimation -------------------------------------------------
