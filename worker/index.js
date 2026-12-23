@@ -130,6 +130,10 @@ export default {
     // it must answer before the origin allowlist and POST-only guards below. It
     // never returns job data in the body; it only 302-redirects to the calculator.
     if (request.method === 'GET' && path.startsWith('/r/')) {
+      // /r/<JOB#>/guitar.jpg and /r/<JOB#>/pack.jpg serve that job's photos for
+      // the reminder emails (Airtable attachment links expire, these do not).
+      const img = path.match(/^\/r\/(J\d{1,5})\/(guitar|pack)\.jpg$/);
+      if (img) return handleReorderImage(img[1], img[2], env);
       return handleReorderRedirect(path, env);
     }
 
@@ -389,6 +393,65 @@ async function handleReorderRedirect(path, env) {
   push('cl', f[REORDER_FIELDS.client]);
 
   return redirect(`${TOOL_URL}?${parts.join('&')}`);
+}
+
+// ---- Job photos for emails (/r/<JOB#>/guitar.jpg, /r/<JOB#>/pack.jpg) ----
+
+// Attachment fields on Guitar Jobs. Guitar Main Photo is a lookup from the
+// Guitar record; Strings Installed (Image) is the pack label shot on the job.
+const REORDER_IMAGE_FIELDS = {
+  guitar: 'fldWfQL8BCUR6tWSU',  // Guitar Main Photo (lookup of attachments)
+  pack:   'fldCkNJZUzgJGHByS',  // Strings Installed (Image)
+};
+// 600 x 1 transparent GIF: what an email shows when a job has no photo, so the
+// layout closes up instead of showing a broken image.
+const BLANK_GIF_B64 = 'R0lGODlhWAIBAIEAAP///wAAAAAAAAAAACH5BAEAAAAALAAAAABYAgEAAAgqAAEIHEiwoMGDCBMqXMiwocOHECNKnEixosWLGDNq3Mixo8ePIEOKLBgQADs=';
+
+function blankImage() {
+  const bin = atob(BLANK_GIF_B64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new Response(bytes, {
+    status: 200,
+    headers: { 'Content-Type': 'image/gif', 'Cache-Control': 'public, max-age=3600' },
+  });
+}
+
+/**
+ * Streams one photo for a job. Looks the job up by Job #, takes the first
+ * attachment in the field, and returns Airtable's large thumbnail (falls back
+ * to the full file). Any miss (bad job, no photo, Airtable error) returns the
+ * blank image with a 200 so an email never shows a broken picture.
+ */
+async function handleReorderImage(jobNum, kind, env) {
+  const fieldId = REORDER_IMAGE_FIELDS[kind];
+  if (!fieldId || !env.AIRTABLE_TOKEN) return blankImage();
+  try {
+    const url = `https://api.airtable.com/v0/${AT_BASE}/${AT_JOBS}` +
+      `?maxRecords=1&returnFieldsByFieldId=true` +
+      `&filterByFormula=${encodeURIComponent(`{Job #}='${jobNum}'`)}` +
+      `&fields%5B%5D=${fieldId}`;
+    const r = await fetch(url, { headers: { Authorization: `Bearer ${env.AIRTABLE_TOKEN}` } });
+    if (!r.ok) return blankImage();
+    const j = await r.json();
+    const rec = j.records && j.records[0];
+    const list = rec && rec.fields && rec.fields[fieldId];
+    const att = Array.isArray(list) ? list.find((a) => a && a.url && String(a.type || '').startsWith('image/')) : null;
+    if (!att) return blankImage();
+    const src = (att.thumbnails && att.thumbnails.large && att.thumbnails.large.url) || att.url;
+    const imgRes = await fetch(src);
+    if (!imgRes.ok || !imgRes.body) return blankImage();
+    return new Response(imgRes.body, {
+      status: 200,
+      headers: {
+        'Content-Type': imgRes.headers.get('Content-Type') || att.type || 'image/jpeg',
+        // Photos rarely change; a day of caching keeps email opens off Airtable.
+        'Cache-Control': 'public, max-age=86400',
+      },
+    });
+  } catch {
+    return blankImage();
+  }
 }
 
 // ---- Shopify Files: upload pack label image ---------------------------
@@ -840,6 +903,28 @@ async function handleCreateDraftOrder(request, env, origin) {
       502,
       origin
     );
+  }
+
+  // Let the customer type a discount code at checkout. Draft orders default to
+  // codes OFF, and the REST create call has no reliable switch for it, so flip it
+  // with one GraphQL update. Non-fatal: if it fails the checkout still works,
+  // just without the code box.
+  try {
+    await fetch(`https://${SHOPIFY_SHOP_DOMAIN}/admin/api/${SHOPIFY_API_VERSION}/graphql.json`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Shopify-Access-Token': accessToken },
+      body: JSON.stringify({
+        query: `mutation allowCodes($id: ID!, $input: DraftOrderInput!) {
+          draftOrderUpdate(id: $id, input: $input) { draftOrder { id } userErrors { field message } }
+        }`,
+        variables: {
+          id: `gid://shopify/DraftOrder/${draftOrderId}`,
+          input: { allowDiscountCodesInCheckout: true },
+        },
+      }),
+    });
+  } catch (_e) {
+    // ignore - see note above
   }
 
   return jsonResponse(
