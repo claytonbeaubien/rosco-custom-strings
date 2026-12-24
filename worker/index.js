@@ -118,12 +118,7 @@ Examples:
 Refuse any non-instrument request by returning {"scale_length": null, "string_count": null, "note": "Not a guitar or bass lookup."}.`;
 
 export default {
-  // Cron trigger (daily, see wrangler.toml): tidy up checkouts nobody finished.
-  async scheduled(event, env, ctx) {
-    ctx.waitUntil(cleanupAbandonedDrafts(env));
-  },
-
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const origin = request.headers.get('Origin') || '';
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, '') || '/';
@@ -157,7 +152,11 @@ export default {
 
     // Route dispatch
     if (path === '/create-draft-order') {
-      return handleCreateDraftOrder(request, env, origin);
+      const res = await handleCreateDraftOrder(request, env, origin);
+      // A new checkout is the cue to tidy up old ones nobody finished. Runs
+      // after the customer has their answer, so it never slows them down.
+      if (res.status === 200 && ctx) ctx.waitUntil(cleanupAbandonedDrafts(env));
+      return res;
     }
     if (path === '/add-to-job') {
       return handleAddToJob(request, env, origin);
@@ -628,17 +627,18 @@ async function uploadPackLabelToShopify(base64DataUrl, accessToken) {
   return null;
 }
 
-// ---- Daily clean-up of abandoned checkouts -----------------------------
+// ---- Clean-up of abandoned checkouts ----------------------------------
 //
 // Every checkout from the tool starts life as a Shopify draft order. When the
 // customer pays it becomes a real order; when they leave it just sits there.
-// Once a day (cron trigger, see wrangler.toml) this logs each leftover to the
-// Airtable table "String Checkouts Not Completed" and then deletes the draft.
-// Only drafts that are all three of: tagged custom-pack-tool (made by this
-// tool), still open (never paid), and older than ABANDONED_AFTER_DAYS.
-// A draft is never deleted unless its row was written first.
+// No timer: each time someone starts a new checkout, this runs in the
+// background, logs each leftover to the Airtable table "String Checkouts Not
+// Completed" and then deletes the draft. Only drafts that are all three of:
+// tagged custom-pack-tool (made by this tool), still open (never paid), and
+// older than ABANDONED_AFTER_DAYS. A draft tagged "keep" in Shopify is left
+// alone. A draft is never deleted unless its row was written first.
 const ABANDONED_AFTER_DAYS = 7;
-const ABANDONED_MAX_PER_RUN = 30;  // keeps one run well under the Workers subrequest cap
+const ABANDONED_MAX_PER_RUN = 20;  // keeps one run well under the Workers subrequest cap
 const AT_ABANDONED = 'tblf48N7Wk2U8w2Jw';  // String Checkouts Not Completed
 const AT_ABANDONED_F = {
   draft: 'fldZOaLH2iDuiOnXT', started: 'fldbhhlIvqsPipVux', packs: 'fld5oTOkxvAZCIfkr',
@@ -687,13 +687,13 @@ async function cleanupAbandonedDrafts(env, now = Date.now()) {
           }
         }
       }`,
-      { q: `tag:custom-pack-tool status:open created_at:<'${cutoffIso}'`, n: ABANDONED_MAX_PER_RUN }
+      { q: `tag:custom-pack-tool -tag:keep status:open created_at:<'${cutoffIso}'`, n: ABANDONED_MAX_PER_RUN }
     );
     // Re-check every rule here too, so a loose search match can never delete
     // a paid order, a hand-made draft, or a checkout someone may still use.
     const stale = (data.draftOrders.nodes || []).filter((d) =>
       d.status === 'OPEN' &&
-      Array.isArray(d.tags) && d.tags.includes('custom-pack-tool') &&
+      Array.isArray(d.tags) && d.tags.includes('custom-pack-tool') && !d.tags.includes('keep') &&
       Date.parse(d.createdAt) < cutoffMs);
     out.found = stale.length;
 

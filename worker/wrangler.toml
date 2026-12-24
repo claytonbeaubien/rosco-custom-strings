@@ -24,9 +24,3 @@ workers_dev = true
 routes = [
   { pattern = "go.roscoguitars.com/r/*", zone_name = "roscoguitars.com" },
 ]
-
-# Daily clean-up of abandoned string tool checkouts (see cleanupAbandonedDrafts
-# in index.js): logs each leftover draft order to Airtable, then deletes it.
-# 11:17 UTC is about 3 to 4 am Pacific.
-[triggers]
-crons = ["17 11 * * *"]
