@@ -118,6 +118,11 @@ Examples:
 Refuse any non-instrument request by returning {"scale_length": null, "string_count": null, "note": "Not a guitar or bass lookup."}.`;
 
 export default {
+  // Cron trigger (daily, see wrangler.toml): tidy up checkouts nobody finished.
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(cleanupAbandonedDrafts(env));
+  },
+
   async fetch(request, env) {
     const origin = request.headers.get('Origin') || '';
     const url = new URL(request.url);
@@ -621,6 +626,122 @@ async function uploadPackLabelToShopify(base64DataUrl, accessToken) {
     }
   }
   return null;
+}
+
+// ---- Daily clean-up of abandoned checkouts -----------------------------
+//
+// Every checkout from the tool starts life as a Shopify draft order. When the
+// customer pays it becomes a real order; when they leave it just sits there.
+// Once a day (cron trigger, see wrangler.toml) this logs each leftover to the
+// Airtable table "String Checkouts Not Completed" and then deletes the draft.
+// Only drafts that are all three of: tagged custom-pack-tool (made by this
+// tool), still open (never paid), and older than ABANDONED_AFTER_DAYS.
+// A draft is never deleted unless its row was written first.
+const ABANDONED_AFTER_DAYS = 7;
+const ABANDONED_MAX_PER_RUN = 30;  // keeps one run well under the Workers subrequest cap
+const AT_ABANDONED = 'tblf48N7Wk2U8w2Jw';  // String Checkouts Not Completed
+const AT_ABANDONED_F = {
+  draft: 'fldZOaLH2iDuiOnXT', started: 'fldbhhlIvqsPipVux', packs: 'fld5oTOkxvAZCIfkr',
+  count: 'fldJgBu6GnyFo6Zb7', subtotal: 'fldWBB68QHWdsqrG6', reorder: 'fldXH7uupI5IeRdGR',
+};
+
+async function cleanupAbandonedDrafts(env, now = Date.now()) {
+  const out = { found: 0, logged: 0, deleted: 0, errors: [] };
+  try {
+    if (!env.SHOPIFY_CLIENT_ID || !env.SHOPIFY_CLIENT_SECRET || !env.AIRTABLE_TOKEN) {
+      out.errors.push('missing credentials');
+      return out;
+    }
+    const tokenRes = await fetch(`https://${SHOPIFY_SHOP_DOMAIN}/admin/oauth/access_token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Accept': 'application/json' },
+      body: new URLSearchParams({
+        grant_type: 'client_credentials',
+        client_id: env.SHOPIFY_CLIENT_ID,
+        client_secret: env.SHOPIFY_CLIENT_SECRET,
+      }).toString(),
+    });
+    const accessToken = tokenRes.ok ? (await tokenRes.json()).access_token : null;
+    if (!accessToken) { out.errors.push('shopify auth ' + tokenRes.status); return out; }
+
+    const gql = async (query, variables) => {
+      const r = await fetch(`https://${SHOPIFY_SHOP_DOMAIN}/admin/api/${SHOPIFY_API_VERSION}/graphql.json`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Shopify-Access-Token': accessToken },
+        body: JSON.stringify({ query, variables }),
+      });
+      const j = await r.json();
+      if (!r.ok || j.errors) throw new Error('shopify ' + r.status + ' ' + JSON.stringify(j.errors || '').slice(0, 200));
+      return j.data;
+    };
+
+    const cutoffMs = now - ABANDONED_AFTER_DAYS * 86400000;
+    const cutoffIso = new Date(cutoffMs).toISOString().slice(0, 19) + 'Z';
+    const data = await gql(
+      `query($q: String!, $n: Int!) {
+        draftOrders(first: $n, query: $q, sortKey: ID) {
+          nodes {
+            id name createdAt status tags note2
+            subtotalPriceSet { shopMoney { amount } }
+            lineItems(first: 20) { nodes { title quantity } }
+          }
+        }
+      }`,
+      { q: `tag:custom-pack-tool status:open created_at:<'${cutoffIso}'`, n: ABANDONED_MAX_PER_RUN }
+    );
+    // Re-check every rule here too, so a loose search match can never delete
+    // a paid order, a hand-made draft, or a checkout someone may still use.
+    const stale = (data.draftOrders.nodes || []).filter((d) =>
+      d.status === 'OPEN' &&
+      Array.isArray(d.tags) && d.tags.includes('custom-pack-tool') &&
+      Date.parse(d.createdAt) < cutoffMs);
+    out.found = stale.length;
+
+    const dayFmt = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Vancouver' });
+    const F = AT_ABANDONED_F;
+    for (let i = 0; i < stale.length; i += 10) {
+      const chunk = stale.slice(i, i + 10);
+      const records = chunk.map((d) => {
+        const lines = (d.lineItems && d.lineItems.nodes) || [];
+        const reorder = /Re-order of ([^.]+)\./.exec(d.note2 || '');
+        return { fields: {
+          [F.draft]: d.name,
+          [F.started]: dayFmt.format(new Date(d.createdAt)),
+          [F.packs]: lines.map((l) => `${l.quantity} x ${l.title}`).join('\n'),
+          [F.count]: lines.reduce((n, l) => n + (l.quantity || 0), 0),
+          [F.subtotal]: Number(d.subtotalPriceSet?.shopMoney?.amount) || 0,
+          [F.reorder]: reorder ? reorder[1] : '',
+        } };
+      });
+      const logRes = await fetch(`https://api.airtable.com/v0/${AT_BASE}/${AT_ABANDONED}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${env.AIRTABLE_TOKEN}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ records }),
+      });
+      if (!logRes.ok) {
+        out.errors.push('airtable ' + logRes.status + ' ' + (await logRes.text()).slice(0, 150));
+        break;  // nothing gets deleted without its row
+      }
+      out.logged += chunk.length;
+      for (const d of chunk) {
+        try {
+          const del = await gql(
+            `mutation($id: ID!) { draftOrderDelete(input: { id: $id }) { deletedId userErrors { field message } } }`,
+            { id: d.id }
+          );
+          const errs = del.draftOrderDelete.userErrors || [];
+          if (errs.length) out.errors.push(d.name + ': ' + errs.map((e) => e.message).join('; '));
+          else out.deleted += 1;
+        } catch (err) {
+          out.errors.push(d.name + ': ' + String(err).slice(0, 120));
+        }
+      }
+    }
+  } catch (err) {
+    out.errors.push(String(err).slice(0, 200));
+  }
+  console.log('abandoned checkout clean-up', JSON.stringify(out));
+  return out;
 }
 
 // ---- Shopify draft order ----------------------------------------------
