@@ -21,6 +21,7 @@
  *
  * --- Shopify draft order (/create-draft-order) ---
  * Request:  { pack: {...}, quantity: number }   (see handleCreateDraftOrder)
+ *       or:  { packs: [{ pack: {...}, quantity: number }, ...] }  (cart, one line item per pack)
  * Response: { invoice_url: string, draft_order_id: number }
  *           or { error: string, detail?: string } on failure.
  *
@@ -55,6 +56,8 @@ const SHOPIFY_SHOP_DOMAIN = 'jaubtg-0b.myshopify.com';
 // Pin a stable Admin API version. Bump as needed; Shopify supports each
 // version for ~12 months. See https://shopify.dev/docs/api/usage/versioning
 const SHOPIFY_API_VERSION = '2026-04';
+// Most different packs allowed on one draft order (the tool's cart).
+const MAX_CART_PACKS = 10;
 
 // Variant ID of the "Custom String Pack" Shopify product. NOT currently
 // wired into the line item below - see comment there for why. Kept here
@@ -623,8 +626,8 @@ async function uploadPackLabelToShopify(base64DataUrl, accessToken) {
 // ---- Shopify draft order ----------------------------------------------
 
 /**
- * Creates a Shopify Draft Order with a single custom line item priced at
- * the calculated total, and Pack details attached as line-item properties
+ * Creates a Shopify Draft Order with one custom line item per pack, each
+ * priced at its calculated total, and Pack details attached as line-item properties
  * so they show up on the order in Shopify admin and on the customer's
  * receipt. Returns the invoice_url which the browser redirects to for
  * checkout (Shopify-hosted, collects shipping address + payment).
@@ -644,20 +647,35 @@ async function handleCreateDraftOrder(request, env, origin) {
     return jsonResponse({ error: 'Invalid request body.' }, 400, origin);
   }
 
-  // Validate pack
-  const pack = body?.pack;
-  if (!pack || typeof pack !== 'object') {
-    return jsonResponse({ error: 'Missing pack.' }, 400, origin);
+  // One pack ({ pack, quantity }, the original shape) or a cart of packs
+  // ({ packs: [{ pack, quantity }, ...] }). Each pack becomes its own line
+  // item on one draft order, so a customer with several guitars pays once.
+  const entries = Array.isArray(body?.packs)
+    ? body.packs
+    : [{ pack: body?.pack, quantity: body?.quantity }];
+  if (entries.length === 0) {
+    return jsonResponse({ error: 'Cart is empty.' }, 400, origin);
   }
-  if (!Array.isArray(pack.strings) || pack.strings.length === 0) {
-    return jsonResponse({ error: 'Pack has no strings.' }, 400, origin);
+  if (entries.length > MAX_CART_PACKS) {
+    return jsonResponse({ error: `Too many packs in one order (max ${MAX_CART_PACKS}).` }, 400, origin);
   }
-  // Sanity-check price. Cap at $1000 to prevent absurd / malicious values
-  // from being submitted to Shopify (real packs are $20–$80 range).
-  if (typeof pack.price !== 'number' || pack.price <= 0 || pack.price > 1000) {
-    return jsonResponse({ error: 'Invalid pack price.' }, 400, origin);
+  const cart = [];
+  for (const entry of entries) {
+    const pack = entry?.pack;
+    if (!pack || typeof pack !== 'object') {
+      return jsonResponse({ error: 'Missing pack.' }, 400, origin);
+    }
+    if (!Array.isArray(pack.strings) || pack.strings.length === 0) {
+      return jsonResponse({ error: 'Pack has no strings.' }, 400, origin);
+    }
+    // Sanity-check price. Cap at $1000 to prevent absurd / malicious values
+    // from being submitted to Shopify (real packs are $20–$80 range).
+    if (typeof pack.price !== 'number' || pack.price <= 0 || pack.price > 1000) {
+      return jsonResponse({ error: 'Invalid pack price.' }, 400, origin);
+    }
+    const qty = Math.max(1, Math.min(20, parseInt(entry.quantity, 10) || 1));
+    cart.push({ pack, qty });
   }
-  const qty = Math.max(1, Math.min(20, parseInt(body.quantity, 10) || 1));
 
   // Verify env vars are configured (otherwise calls will fail in confusing
   // ways downstream - fail fast with a clear error instead).
@@ -713,7 +731,7 @@ async function handleCreateDraftOrder(request, env, origin) {
     );
   }
 
-  // 2. Build line-item properties from the pack spec. These show up under
+  // 2. Build one line item per pack. Line-item properties come from the pack spec. These show up under
   // the line item in the Shopify order and on the customer's receipt.
   //
   // pack.strings arrives ordered string_num 1..N (1 = thinnest/highest
@@ -722,143 +740,148 @@ async function handleCreateDraftOrder(request, env, origin) {
   // sort descending by string_num for these display lists - matches the
   // on-page string table, which sorts the same way (see buildStringTable
   // in index.html).
-  const displayOrderStrings = [...pack.strings].sort(
-    (a, b) => (b.string_num || 0) - (a.string_num || 0)
-  );
-  const gaugeList = displayOrderStrings
-    .map((s) => s.gauge_display || (typeof s.gauge === 'number'
-      ? `.${String(Math.round(s.gauge * 1000)).padStart(3, '0')}`
-      : '?'))
-    .join(' / ');
-  const noteList = displayOrderStrings
-    .map((s) => s.note || '')
-    .filter(Boolean)
-    .join(' ');
-  const typeList = displayOrderStrings
-    .map((s) => s.type || '')
-    .filter(Boolean)
-    .join(' / ');
-  // D'Addario part number per string - used to match Airtable String
-  // Inventory exactly when the order is fulfilled. Sent by the calculator
-  // as `part_number` on each string (the prod_code that priced it).
-  const partList = displayOrderStrings
-    .map((s) => s.part_number || '')
-    .filter(Boolean)
-    .join(' / ');
+  const lineItems = [];
+  const reorderRefs = [];
+  for (const { pack, qty } of cart) {
+    const displayOrderStrings = [...pack.strings].sort(
+      (a, b) => (b.string_num || 0) - (a.string_num || 0)
+    );
+    const gaugeList = displayOrderStrings
+      .map((s) => s.gauge_display || (typeof s.gauge === 'number'
+        ? `.${String(Math.round(s.gauge * 1000)).padStart(3, '0')}`
+        : '?'))
+      .join(' / ');
+    const noteList = displayOrderStrings
+      .map((s) => s.note || '')
+      .filter(Boolean)
+      .join(' ');
+    const typeList = displayOrderStrings
+      .map((s) => s.type || '')
+      .filter(Boolean)
+      .join(' / ');
+    // D'Addario part number per string - used to match Airtable String
+    // Inventory exactly when the order is fulfilled. Sent by the calculator
+    // as `part_number` on each string (the prod_code that priced it).
+    const partList = displayOrderStrings
+      .map((s) => s.part_number || '')
+      .filter(Boolean)
+      .join(' / ');
 
-  const estGrams = estimatePackWeightGrams(pack.strings);
-  const properties = [
-    { name: 'Tuning', value: String(pack.tuning || '-') },
-    { name: 'Scale Length', value: pack.scale ? `${pack.scale}"` : '-' },
-    { name: 'String Count', value: String(pack.string_count || pack.strings.length) },
-    { name: 'Gauges (low to high)', value: gaugeList || '-' },
-  ];
-  if (noteList) properties.push({ name: 'Notes (low to high)', value: noteList });
-  if (typeList) properties.push({ name: 'String Types', value: typeList });
-  // Visible weight as a property - Shopify's per-line-item `grams` field
-  // doesn't always carry through on custom line items (no variant), so
-  // surfacing the number here lets Clayton type it into the label dialog
-  // manually if needed.
-  properties.push({ name: 'Weight (est.)', value: `${estGrams} g` });
-  // D'Addario part numbers - merchant-only. The underscore prefix hides this
-  // from the customer's cart, checkout, and order confirmation (same trick as
-  // `_Pack Label` below); it stays visible in the Shopify admin order and is
-  // read by the Make.com automation to deduct Airtable String Inventory.
-  if (partList) {
-    properties.push({ name: '_Part Numbers (low to high)', value: partList });
-  }
-
-  // Upload the rendered pack label canvas (PNG) to Shopify Files and add
-  // its public CDN URL as a customer-visible `Pack Label` property. This
-  // is a best-effort upload: failure (network blip, image too large, etc)
-  // returns null and we just skip the property - the order still goes
-  // through. Cap added at the helper to avoid wedging checkout on huge
-  // images. Cost: 3-4 GraphQL calls + 1 multipart upload ≈ 1-3s per order.
-  if (pack.imageDataUrl) {
-    try {
-      const labelImageUrl = await uploadPackLabelToShopify(pack.imageDataUrl, accessToken);
-      if (labelImageUrl) {
-        properties.push({ name: 'Pack Label', value: labelImageUrl });
-      }
-    } catch (_e) {
-      // Defensive - helper already swallows its own errors, but belt-and-
-      // suspenders: never let an image upload glitch kill the order.
+    const estGrams = estimatePackWeightGrams(pack.strings);
+    const properties = [
+      { name: 'Tuning', value: String(pack.tuning || '-') },
+      { name: 'Scale Length', value: pack.scale ? `${pack.scale}"` : '-' },
+      { name: 'String Count', value: String(pack.string_count || pack.strings.length) },
+      { name: 'Gauges (low to high)', value: gaugeList || '-' },
+    ];
+    if (noteList) properties.push({ name: 'Notes (low to high)', value: noteList });
+    if (typeList) properties.push({ name: 'String Types', value: typeList });
+    // Visible weight as a property - Shopify's per-line-item `grams` field
+    // doesn't always carry through on custom line items (no variant), so
+    // surfacing the number here lets Clayton type it into the label dialog
+    // manually if needed.
+    properties.push({ name: 'Weight (est.)', value: `${estGrams} g` });
+    // D'Addario part numbers - merchant-only. The underscore prefix hides this
+    // from the customer's cart, checkout, and order confirmation (same trick as
+    // `_Pack Label` below); it stays visible in the Shopify admin order and is
+    // read by the Make.com automation to deduct Airtable String Inventory.
+    if (partList) {
+      properties.push({ name: '_Part Numbers (low to high)', value: partList });
     }
+
+    // Upload the rendered pack label canvas (PNG) to Shopify Files and add
+    // its public CDN URL as a customer-visible `Pack Label` property. This
+    // is a best-effort upload: failure (network blip, image too large, etc)
+    // returns null and we just skip the property - the order still goes
+    // through. Cap added at the helper to avoid wedging checkout on huge
+    // images. Cost: 3-4 GraphQL calls + 1 multipart upload ≈ 1-3s per order.
+    if (pack.imageDataUrl) {
+      try {
+        const labelImageUrl = await uploadPackLabelToShopify(pack.imageDataUrl, accessToken);
+        if (labelImageUrl) {
+          properties.push({ name: 'Pack Label', value: labelImageUrl });
+        }
+      } catch (_e) {
+        // Defensive - helper already swallows its own errors, but belt-and-
+        // suspenders: never let an image upload glitch kill the order.
+      }
+    }
+
+    // Deep-link to the calculator in "print mode" - encodes the pack spec
+    // into a URL Clayton can click from the order to render and print the
+    // label image. Property name is prefixed with underscore so Shopify
+    // hides it from the customer's order confirmation; merchant only.
+    try {
+      const packSpec = {
+        v: 1,
+        c: pack.string_count || pack.strings.length,
+        s: pack.scale,
+        t: pack.tuning || '',
+        st: pack.strings.map((s) => ({
+          n: s.string_num,
+          no: s.note,
+          g: s.gauge_display || (typeof s.gauge === 'number' ? String(s.gauge) : s.gauge),
+          ty: s.type || 'wound',
+          t: s.tension_lbs,
+          pn: s.part_number || '',
+        })),
+        // Label-info text the customer entered - drives the banner.
+        n: pack.label_name || '',
+        gt: pack.label_guitar || '',
+        bn: pack.label_band || '',
+      };
+      // btoa expects Latin-1; pass through encodeURIComponent + escape to
+      // handle any UTF-8 chars in tuning names safely.
+      const json = JSON.stringify(packSpec);
+      const b64 = btoa(unescape(encodeURIComponent(json)));
+      const labelUrl = `https://strings.roscoguitars.com/?print=${encodeURIComponent(b64)}`;
+      properties.push({ name: '_Pack Label (print)', value: labelUrl });
+    } catch (_e) {
+      // Non-fatal - order still works without the deep link.
+    }
+
+    const title = String(
+      pack.title || `Custom String Pack - ${pack.tuning || ''} ${pack.scale ? pack.scale + '"' : ''}`
+    ).trim().slice(0, 200);
+
+    // Re-order source job - the public "re-order this pack" link (?ref=J270) rides
+    // in on the snapshot as pack.reorder_ref so the order shows it's a re-order.
+    // Sanitised to a short safe token; absent/blank on a fresh build.
+    const reorderRef = (typeof pack.reorder_ref === 'string' ? pack.reorder_ref.trim() : '')
+      .replace(/[^\w .#-]/g, '')
+      .slice(0, 40);
+
+    lineItems.push({
+      // NOTE: we tried setting `variant_id: CUSTOM_PACK_VARIANT_ID` here
+      // to get a branded thumbnail on the line item, but Shopify's
+      // REST Draft Order API silently inherits the variant's price
+      // ($0.00 on our placeholder variant) and ignores the `price`
+      // override below - every order came through at $0. Reverted to a
+      // pure custom line item so per-pack pricing works again. The
+      // empty image placeholder on the order summary returns until we
+      // sort the right pattern (likely: update variant price on the
+      // fly via GraphQL `productVariantsBulkUpdate` before creating
+      // the draft order, or switch to GraphQL DraftOrderCreate which
+      // honors `originalUnitPrice` on variant line items).
+      title,
+      price: pack.price.toFixed(2),
+      quantity: qty,
+      taxable: true,
+      requires_shipping: true,
+      // Weight in grams - drives real-time Canada Post rates and gives
+      // Shopify-Shipping label-creation a sensible default if you ever
+      // turn that on. Estimator is conservative (rounds up).
+      grams: estGrams,
+      properties,
+    });
+    if (reorderRef && !reorderRefs.includes(reorderRef)) reorderRefs.push(reorderRef);
   }
-
-  // Deep-link to the calculator in "print mode" - encodes the pack spec
-  // into a URL Clayton can click from the order to render and print the
-  // label image. Property name is prefixed with underscore so Shopify
-  // hides it from the customer's order confirmation; merchant only.
-  try {
-    const packSpec = {
-      v: 1,
-      c: pack.string_count || pack.strings.length,
-      s: pack.scale,
-      t: pack.tuning || '',
-      st: pack.strings.map((s) => ({
-        n: s.string_num,
-        no: s.note,
-        g: s.gauge_display || (typeof s.gauge === 'number' ? String(s.gauge) : s.gauge),
-        ty: s.type || 'wound',
-        t: s.tension_lbs,
-        pn: s.part_number || '',
-      })),
-      // Label-info text the customer entered - drives the banner.
-      n: pack.label_name || '',
-      gt: pack.label_guitar || '',
-      bn: pack.label_band || '',
-    };
-    // btoa expects Latin-1; pass through encodeURIComponent + escape to
-    // handle any UTF-8 chars in tuning names safely.
-    const json = JSON.stringify(packSpec);
-    const b64 = btoa(unescape(encodeURIComponent(json)));
-    const labelUrl = `https://strings.roscoguitars.com/?print=${encodeURIComponent(b64)}`;
-    properties.push({ name: '_Pack Label (print)', value: labelUrl });
-  } catch (_e) {
-    // Non-fatal - order still works without the deep link.
-  }
-
-  const title = String(
-    pack.title || `Custom String Pack - ${pack.tuning || ''} ${pack.scale ? pack.scale + '"' : ''}`
-  ).trim().slice(0, 200);
-
-  // Re-order source job - the public "re-order this pack" link (?ref=J270) rides
-  // in on the snapshot as pack.reorder_ref so the order shows it's a re-order.
-  // Sanitised to a short safe token; absent/blank on a fresh build.
-  const reorderRef = (typeof pack.reorder_ref === 'string' ? pack.reorder_ref.trim() : '')
-    .replace(/[^\w .#-]/g, '')
-    .slice(0, 40);
 
   const draftPayload = {
     draft_order: {
-      line_items: [
-        {
-          // NOTE: we tried setting `variant_id: CUSTOM_PACK_VARIANT_ID` here
-          // to get a branded thumbnail on the line item, but Shopify's
-          // REST Draft Order API silently inherits the variant's price
-          // ($0.00 on our placeholder variant) and ignores the `price`
-          // override below - every order came through at $0. Reverted to a
-          // pure custom line item so per-pack pricing works again. The
-          // empty image placeholder on the order summary returns until we
-          // sort the right pattern (likely: update variant price on the
-          // fly via GraphQL `productVariantsBulkUpdate` before creating
-          // the draft order, or switch to GraphQL DraftOrderCreate which
-          // honors `originalUnitPrice` on variant line items).
-          title,
-          price: pack.price.toFixed(2),
-          quantity: qty,
-          taxable: true,
-          requires_shipping: true,
-          // Weight in grams - drives real-time Canada Post rates and gives
-          // Shopify-Shipping label-creation a sensible default if you ever
-          // turn that on. Estimator is conservative (rounds up).
-          grams: estGrams,
-          properties,
-        },
-      ],
-      tags: reorderRef ? 'custom-pack-tool, reorder' : 'custom-pack-tool',
-      note: (reorderRef ? `Re-order of ${reorderRef}. ` : '') + 'Generated by the Rosco Custom Pack Generator.',
+      line_items: lineItems,
+      tags: reorderRefs.length ? 'custom-pack-tool, reorder' : 'custom-pack-tool',
+      note: (reorderRefs.length ? `Re-order of ${reorderRefs.join(', ')}. ` : '') + 'Generated by the Rosco Custom Pack Generator.',
       use_customer_default_address: false,
     },
   };
