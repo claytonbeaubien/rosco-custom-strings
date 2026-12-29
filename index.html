@@ -1844,6 +1844,8 @@ function availableGaugesForString(str, total){
 // ".070 .050 .034 ..."). Picks the closest stocked gauge when not exact, then lets
 // onGaugeChange recalc tension/part. Wrong count or any unparseable value = ignore
 // g entirely and keep the recommended pack.
+// A trailing w (".019w") asks for the wound string where a gauge is made both ways
+// (17 to 20 on strings 2 and 3). Without it the plain one wins, as before.
 function forceGaugesFromURL(gRaw){
   if(!currentPack || !gRaw) return;
   const toks = gRaw.trim().split(/\s+/).filter(Boolean);
@@ -1862,7 +1864,11 @@ function forceGaugesFromURL(gRaw){
     const strNum = total - i;
     const str = currentPack.strings.find(s => s.string_num === strNum);
     if(!str) continue;
-    const list = availableGaugesForString(str, total);
+    let list = availableGaugesForString(str, total);
+    if(/w$/i.test(toks[i])){
+      const wound = list.filter(o => GAUGES_WOUND_ALL.includes(o));
+      if(wound.length) list = wound;  // no wound option on this string -> normal match
+    }
     if(!list.length) continue;
     let best = null, bestDiff = Infinity;
     for(const opt of list){
