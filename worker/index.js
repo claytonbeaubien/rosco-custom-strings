@@ -183,6 +183,9 @@ export default {
     if (path === '/add-to-job') {
       return handleAddToJob(request, env, origin);
     }
+    if (path === '/stock') {
+      return handleStock(env, origin);
+    }
     if (path === '/evertune-to-job') {
       return handleEverTuneToJob(request, env, origin);
     }
@@ -1163,6 +1166,50 @@ const AT_F = {
   image:   'fldCkNJZUzgJGHByS',  // Strings Installed (Image) (attachment, report pack image)
   print:   'fld7CgZkzxsL0M6st',  // Pack Label Link (url) -> re-open this exact pack in print mode
 };
+
+// ---- Shelf counts for the "In stock" / "About 2 weeks" note (/stock) ----
+// Returns { stock: { "PL010": 8, ... } } from String Inventory, read only.
+// Kept in memory for a minute so page loads don't pile onto Airtable's rate
+// limit. If Airtable is down, a copy up to 15 minutes old is used; after that
+// the answer is an error and the tool hides the note.
+const INV_PART = 'fld2O9FXtksb7XMNq';     // D'Addario part # (single select)
+const INV_ON_HAND = 'fldRJZa7sTnTzC7O0';  // on the shelf (rollup of the stock transactions)
+const STOCK_FRESH_MS = 60 * 1000;
+const STOCK_STALE_MS = 15 * 60 * 1000;
+let stockCache = null;  // { at, stock }
+
+async function handleStock(env, origin) {
+  const age = stockCache ? Date.now() - stockCache.at : Infinity;
+  if (age >= STOCK_FRESH_MS) {
+    try {
+      stockCache = { stock: await readStock(env), at: Date.now() };
+    } catch (err) {
+      console.error('stock read failed', String(err).slice(0, 200));
+      if (age >= STOCK_STALE_MS) return jsonResponse({ error: 'Stock unavailable.' }, 502, origin);
+    }
+  }
+  return jsonResponse({ stock: stockCache.stock }, 200, origin);
+}
+
+async function readStock(env) {
+  if (!env.AIRTABLE_TOKEN) throw new Error('missing AIRTABLE_TOKEN');
+  const stock = {};
+  let offset = '';
+  do {
+    const r = await fetch(`https://api.airtable.com/v0/${AT_BASE}/${AT_INV}?returnFieldsByFieldId=true&pageSize=100` +
+      `&fields%5B%5D=${INV_PART}&fields%5B%5D=${INV_ON_HAND}` + (offset ? `&offset=${encodeURIComponent(offset)}` : ''),
+    { headers: { Authorization: `Bearer ${env.AIRTABLE_TOKEN}` } });
+    if (!r.ok) throw new Error('airtable ' + r.status);
+    const j = await r.json();
+    for (const rec of j.records || []) {
+      const part = rec.fields[INV_PART];
+      if (part) stock[part] = Math.max(0, Number(rec.fields[INV_ON_HAND]) || 0);
+    }
+    offset = j.offset || '';
+  } while (offset);
+  if (!Object.keys(stock).length) throw new Error('no inventory rows');
+  return stock;
+}
 
 async function handleAddToJob(request, env, origin) {
   let body;
