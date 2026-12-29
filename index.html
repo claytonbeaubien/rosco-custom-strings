@@ -60,7 +60,6 @@ header{background:#1a1a1a;border-bottom:2px solid #2cd5c4;padding:10px 24px;disp
 .stock-note{font-size:12px;font-weight:700;margin-top:3px;line-height:1.3}
 .stock-note.is-in{color:#0f6f64}
 .stock-note.is-wait{color:#8a5a00}
-.stock-note .stock-detail{font-weight:500}
 .buy-modal-value .stock-note{margin-top:0;font-size:14px;text-align:right}
 .actions-buttons{display:flex;gap:6px;flex-shrink:0}
 .btn-icon{background:#fff;border:1px solid #d8d8d8;border-radius:5px;padding:6px 8px;display:flex;align-items:center;gap:4px;cursor:pointer;color:#555;transition:all .12s}
@@ -88,7 +87,6 @@ header{background:#1a1a1a;border-bottom:2px solid #2cd5c4;padding:10px 24px;disp
   /* Buy bar pinned at the very top of the mobile column, slimmed down. */
   .actions-row{order:1;position:sticky;top:0;z-index:6;padding:8px 12px;border-radius:0;border-left:none;border-right:none;margin:-16px -16px 0;width:calc(100% + 32px);box-shadow:0 2px 6px rgba(0,0,0,.06)}
   .actions-row .price-meta{display:none}
-  .actions-row .stock-note .stock-detail{display:none}
   /* Cards extend edge-to-edge to match the buy bar + pack image widths.
      Drop side borders + radius since the edges run off-screen. */
   .card{margin:0 -16px;width:calc(100% + 32px);border-radius:0;border-left:none;border-right:none}
@@ -2266,13 +2264,7 @@ async function submitDraftOrder() {
 // The Worker sends the shelf count for every string in Airtable's String
 // Inventory. A pack is in stock when every string in it is on the shelf. If the
 // counts can't be loaded the note stays hidden and the Buy flow is unchanged.
-const STOCK_LEAD_DAYS = 14;     // a D'Addario order takes about two weeks
 const STOCK_MAX_AGE_MS = 60000; // re-check when a checkout window opens after this
-// Days nothing ships (first and last day away). Add future trips here. The two
-// Airtable pickup text scripts keep their own copy of these dates.
-const STOCK_AWAY = [
-  { from: '2027-01-06', to: '2027-01-18' },
-];
 let stockCounts = null;         // part number -> on the shelf, or null if unknown
 let stockLoadedAt = 0;
 
@@ -2292,8 +2284,9 @@ function refreshStockIfOld() {
 
 // packs: [{ parts: [part numbers], qty }]. Everything listed is counted together,
 // so two packs that share the last string on the shelf are not both "in stock".
-// Returns { inStock, label, detail }, or null when there is nothing sure to say.
-function stockStatus(packs, now = new Date()) {
+// Returns { inStock, label }, or null when there is nothing sure to say.
+// "About 2 weeks" is how long a D'Addario order takes.
+function stockStatus(packs) {
   if (!stockCounts) return null;
   const need = {};
   for (const { parts, qty } of packs) {
@@ -2305,19 +2298,7 @@ function stockStatus(packs, now = new Date()) {
   }
   if (!Object.keys(need).length) return null;
   const inStock = Object.keys(need).every(p => (stockCounts[p] || 0) >= need[p]);
-  // Whole days since 1970, Pacific date, so the customer's time zone is no matter.
-  const dayNum = iso => Date.parse(iso + 'T00:00:00Z') / 86400000;
-  const today = dayNum(new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Vancouver', year: 'numeric', month: '2-digit', day: '2-digit' }).format(now));
-  // An order the day before a trip won't make the mail, so count that day too.
-  const away = STOCK_AWAY.find(a => {
-    const from = dayNum(a.from) - 1, to = dayNum(a.to);
-    const ready = inStock ? today : today + STOCK_LEAD_DAYS;
-    return ready >= from && ready <= to;
-  });
-  const backText = away ? 'ships the week of ' + new Intl.DateTimeFormat('en-CA', { timeZone: 'UTC', month: 'long', day: 'numeric' }).format(new Date(away.to + 'T00:00:00Z')) : '';
-  if (inStock) return { inStock, label: 'In stock', detail: backText };
-  const days = away ? Math.max(STOCK_LEAD_DAYS, dayNum(away.to) - today) : STOCK_LEAD_DAYS;
-  return { inStock, label: `About ${Math.ceil(days / 7)} weeks`, detail: backText || 'some strings need ordering in' };
+  return { inStock, label: inStock ? 'In stock' : 'About 2 weeks' };
 }
 
 function showStockNote(id, status, rowId) {
@@ -2327,8 +2308,7 @@ function showStockNote(id, status, rowId) {
   row.style.display = status ? '' : 'none';
   if (!status) return;
   el.className = 'stock-note ' + (status.inStock ? 'is-in' : 'is-wait');
-  el.innerHTML = escapeHtml(status.label) +
-    (status.detail ? `<span class="stock-detail">, ${escapeHtml(status.detail)}</span>` : '');
+  el.textContent = status.label;
 }
 const cartStockList = () => (CART_ENABLED ? loadCart() : [])
   .map(i => ({ parts: i.pack.strings.map(s => s.part_number), qty: i.qty }));
