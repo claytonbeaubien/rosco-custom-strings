@@ -56,6 +56,12 @@ header{background:#1a1a1a;border-bottom:2px solid #2cd5c4;padding:10px 24px;disp
 .actions-row.is-empty .price-value{color:#bbb}
 .price-inline .price-meta{font-size:11px;color:#888;margin-top:2px;line-height:1.35}
 .actions-row .price-meta .price-warn{color:#b27600}
+/* Stock note: "In stock" / "About 2 weeks" (see STOCK in the script). */
+.stock-note{font-size:12px;font-weight:700;margin-top:3px;line-height:1.3}
+.stock-note.is-in{color:#0f6f64}
+.stock-note.is-wait{color:#8a5a00}
+.stock-note .stock-detail{font-weight:500}
+.buy-modal-value .stock-note{margin-top:0;font-size:14px;text-align:right}
 .actions-buttons{display:flex;gap:6px;flex-shrink:0}
 .btn-icon{background:#fff;border:1px solid #d8d8d8;border-radius:5px;padding:6px 8px;display:flex;align-items:center;gap:4px;cursor:pointer;color:#555;transition:all .12s}
 .btn-icon:hover{border-color:#2cd5c4;color:#2cd5c4}
@@ -82,6 +88,7 @@ header{background:#1a1a1a;border-bottom:2px solid #2cd5c4;padding:10px 24px;disp
   /* Buy bar pinned at the very top of the mobile column, slimmed down. */
   .actions-row{order:1;position:sticky;top:0;z-index:6;padding:8px 12px;border-radius:0;border-left:none;border-right:none;margin:-16px -16px 0;width:calc(100% + 32px);box-shadow:0 2px 6px rgba(0,0,0,.06)}
   .actions-row .price-meta{display:none}
+  .actions-row .stock-note .stock-detail{display:none}
   /* Cards extend edge-to-edge to match the buy bar + pack image widths.
      Drop side borders + radius since the edges run off-screen. */
   .card{margin:0 -16px;width:calc(100% + 32px);border-radius:0;border-left:none;border-right:none}
@@ -99,6 +106,10 @@ header{background:#1a1a1a;border-bottom:2px solid #2cd5c4;padding:10px 24px;disp
   .actions-row{padding:6px 10px;margin:-12px -12px 0;width:calc(100% + 24px)}
   /* Preview-col sticky offset matches the slimmer phone buy bar. */
   .preview-col{padding:8px 3px 10px;margin:0 -12px;width:calc(100% + 24px);top:54px}
+  /* The stock note takes this line, so the pinned bar stays the same height. */
+  .price-line .price-eyebrow-mini{display:none}
+  .actions-row-main .price-line{flex-wrap:nowrap;gap:4px}
+  .actions-row .stock-note{font-size:11px;white-space:nowrap;margin-top:1px}
   .actions-row .price-inline .price-value{font-size:20px}
   .actions-row-main{gap:10px}
   .modal-backdrop{padding-top:48px}
@@ -631,6 +642,7 @@ html.print-mode .print-banner{display:block;background:#f4f5f7;border:1px solid 
           <span class="price-currency" id="price-currency">CAD</span>
         </div>
         <div class="price-meta" id="price-meta">Select a pack to see pricing.</div>
+        <div class="stock-note" id="stock-note" style="display:none"></div>
       </div>
       <button class="btn-buy" id="buy-btn" onclick="onBuyClick()" type="button">Buy this Pack</button>
       <button class="btn-buy" id="add-to-job-btn" onclick="onAddToJobClick()" type="button" style="display:none;background:#159385;color:#fff">Add to Job</button>
@@ -2059,6 +2071,7 @@ function openBuyModal(snapshot) {
   hideBuyModalError();
   setBuyModalSubmitting(false);
   showPromoNote('buy-modal-promo');
+  refreshStockIfOld();
   document.getElementById('buy-modal-backdrop').classList.add('is-open');
 }
 
@@ -2099,6 +2112,7 @@ function updateBuyModalTotal() {
     document.getElementById('buy-modal-cart-amount').textContent = formatMoney(inCart.total);
   }
   document.getElementById('buy-modal-total').textContent = formatMoney(snapshot.price * qty + inCart.total);
+  renderBuyModalStock();
 }
 
 function setBuyModalSubmitting(isSubmitting) {
@@ -2247,6 +2261,100 @@ async function submitDraftOrder() {
 }
 
 // ════════════════════════════════════════════
+// STOCK - "In stock" / "About 2 weeks"
+// ════════════════════════════════════════════
+// The Worker sends the shelf count for every string in Airtable's String
+// Inventory. A pack is in stock when every string in it is on the shelf. If the
+// counts can't be loaded the note stays hidden and the Buy flow is unchanged.
+const STOCK_LEAD_DAYS = 14;     // a D'Addario order takes about two weeks
+const STOCK_MAX_AGE_MS = 60000; // re-check when a checkout window opens after this
+// Days nothing ships (first and last day away). Add future trips here. The two
+// Airtable pickup text scripts keep their own copy of these dates.
+const STOCK_AWAY = [
+  { from: '2027-01-06', to: '2027-01-18' },
+];
+let stockCounts = null;         // part number -> on the shelf, or null if unknown
+let stockLoadedAt = 0;
+
+async function loadStock() {
+  try {
+    const res = await fetch(`${WORKER_BASE_URL}/stock`, { method: 'POST' });
+    const data = await res.json();
+    if (!res.ok || !data.stock) return;
+    stockCounts = data.stock;
+    stockLoadedAt = Date.now();
+    renderStockNotes();
+  } catch (_) {}
+}
+function refreshStockIfOld() {
+  if (Date.now() - stockLoadedAt > STOCK_MAX_AGE_MS) loadStock();
+}
+
+// packs: [{ parts: [part numbers], qty }]. Everything listed is counted together,
+// so two packs that share the last string on the shelf are not both "in stock".
+// Returns { inStock, label, detail }, or null when there is nothing sure to say.
+function stockStatus(packs, now = new Date()) {
+  if (!stockCounts) return null;
+  const need = {};
+  for (const { parts, qty } of packs) {
+    if (!parts.length) return null;
+    for (const p of parts) {
+      if (!p) return null;
+      need[p] = (need[p] || 0) + qty;
+    }
+  }
+  if (!Object.keys(need).length) return null;
+  const inStock = Object.keys(need).every(p => (stockCounts[p] || 0) >= need[p]);
+  // Whole days since 1970, Pacific date, so the customer's time zone is no matter.
+  const dayNum = iso => Date.parse(iso + 'T00:00:00Z') / 86400000;
+  const today = dayNum(new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Vancouver', year: 'numeric', month: '2-digit', day: '2-digit' }).format(now));
+  // An order the day before a trip won't make the mail, so count that day too.
+  const away = STOCK_AWAY.find(a => {
+    const from = dayNum(a.from) - 1, to = dayNum(a.to);
+    const ready = inStock ? today : today + STOCK_LEAD_DAYS;
+    return ready >= from && ready <= to;
+  });
+  const backText = away ? 'ships the week of ' + new Intl.DateTimeFormat('en-CA', { timeZone: 'UTC', month: 'long', day: 'numeric' }).format(new Date(away.to + 'T00:00:00Z')) : '';
+  if (inStock) return { inStock, label: 'In stock', detail: backText };
+  const days = away ? Math.max(STOCK_LEAD_DAYS, dayNum(away.to) - today) : STOCK_LEAD_DAYS;
+  return { inStock, label: `About ${Math.ceil(days / 7)} weeks`, detail: backText || 'some strings need ordering in' };
+}
+
+function showStockNote(id, status, rowId) {
+  const el = document.getElementById(id);
+  const row = rowId ? document.getElementById(rowId) : el;
+  if (!el || !row) return;
+  row.style.display = status ? '' : 'none';
+  if (!status) return;
+  el.className = 'stock-note ' + (status.inStock ? 'is-in' : 'is-wait');
+  el.innerHTML = escapeHtml(status.label) +
+    (status.detail ? `<span class="stock-detail">, ${escapeHtml(status.detail)}</span>` : '');
+}
+const cartStockList = () => (CART_ENABLED ? loadCart() : [])
+  .map(i => ({ parts: i.pack.strings.map(s => s.part_number), qty: i.qty }));
+
+function renderPackStockNote() {
+  const { missing, parts } = calcPackTotal();
+  const list = Object.values(parts);
+  showStockNote('stock-note', list.length && !missing.length ? stockStatus([{ parts: list, qty: 1 }]) : null);
+}
+function renderBuyModalStock() {
+  if (!buyModalState) return;
+  const { snapshot, qty } = buyModalState;
+  showStockNote('buy-modal-stock',
+    stockStatus([{ parts: snapshot.strings.map(s => s.part_number), qty }, ...cartStockList()]), 'buy-modal-stock-row');
+}
+function renderCartStock() {
+  showStockNote('cart-modal-stock', stockStatus(cartStockList()), 'cart-modal-stock-row');
+}
+function renderStockNotes() {
+  renderPackStockNote();
+  renderBuyModalStock();
+  renderCartStock();
+}
+document.addEventListener('DOMContentLoaded', loadStock);
+
+// ════════════════════════════════════════════
 // CART - several packs, one checkout
 // ════════════════════════════════════════════
 // Lets a customer add a pack, build another (or open another re-order link)
@@ -2370,6 +2478,7 @@ function openCartModal(note) {
   hideCartModalError();
   renderCartModal();
   showPromoNote('cart-modal-promo');
+  refreshStockIfOld();
   document.getElementById('cart-modal-backdrop').classList.add('is-open');
 }
 
@@ -2410,6 +2519,7 @@ function renderCartModal() {
     }).join('');
   }
   document.getElementById('cart-modal-total').textContent = formatMoney(cartTotals(items).total);
+  renderCartStock();
   document.getElementById('cart-modal-proceed').disabled = !items.length || cartSubmitting;
 }
 
@@ -2590,6 +2700,7 @@ function updatePackPrice() {
   const valEl = document.getElementById('price-value');
   const metaEl = document.getElementById('price-meta');
   if (!card || !valEl || !metaEl) return;
+  renderPackStockNote();
   if (!currentPack) {
     card.classList.add('is-empty');
     valEl.textContent = '-';
@@ -4035,6 +4146,10 @@ window.applyPackForPrintMode = function(spec) {
         <button type="button" id="buy-modal-qty-plus" aria-label="Increase quantity">+</button>
       </span>
     </div>
+    <div class="buy-modal-row" id="buy-modal-stock-row" style="display:none">
+      <span class="buy-modal-label">Availability</span>
+      <span class="buy-modal-value"><span class="stock-note" id="buy-modal-stock"></span></span>
+    </div>
     <div class="buy-modal-row" id="buy-modal-cart-row" style="display:none">
       <span class="buy-modal-label" id="buy-modal-cart-label">Already in your cart</span>
       <span class="buy-modal-value" id="buy-modal-cart-amount">-</span>
@@ -4059,6 +4174,10 @@ window.applyPackForPrintMode = function(spec) {
     <div class="buy-modal-title" id="cart-modal-title">Your cart</div>
     <div class="buy-modal-sub" id="cart-modal-sub"></div>
     <div id="cart-modal-list"></div>
+    <div class="buy-modal-row" id="cart-modal-stock-row" style="display:none">
+      <span class="buy-modal-label">Availability</span>
+      <span class="buy-modal-value"><span class="stock-note" id="cart-modal-stock"></span></span>
+    </div>
     <div class="buy-modal-row">
       <span class="buy-modal-label">Total <span style="font-weight:500;color:#888">(before shipping &amp; tax)</span></span>
       <span class="buy-modal-total" id="cart-modal-total">-</span>
