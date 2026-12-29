@@ -24,3 +24,9 @@ workers_dev = true
 routes = [
   { pattern = "go.roscoguitars.com/r/*", zone_name = "roscoguitars.com" },
 ]
+
+# Pack label pictures saved at checkout and served at /label/<id>.png
+# (see storePackLabel in index.js). Added 2026-12-29.
+kv_namespaces = [
+  { binding = "PACK_LABELS", id = "9da7a2715a274fa09c177a10fbef5078" },
+]

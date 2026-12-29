@@ -2158,17 +2158,42 @@ function goToCheckout(url, onNewTab) {
   }
 }
 
+// A small PNG of the label for the order. The Worker skips anything over
+// 2 MB and the full 1395 px canvas can be bigger than that, so step the size
+// down until it fits comfortably. Returns '' if the canvas can't be read,
+// and the order then goes through without a picture, as before.
+function labelImageForOrder() {
+  try {
+    const src = document.getElementById('label-canvas');
+    if (!src || !src.width || !src.height) return '';
+    for (const size of [800, 600, 450]) {
+      const c = document.createElement('canvas');
+      c.width = size;
+      c.height = Math.round(size * src.height / src.width);
+      c.getContext('2d').drawImage(src, 0, 0, c.width, c.height);
+      const url = c.toDataURL('image/png');
+      // base64 is about 4/3 the size of the file; keep the file under ~1.2 MB.
+      if (url.length < 1600000) return url;
+    }
+  } catch (_) {}
+  return '';
+}
+
 async function submitDraftOrder() {
   if (!buyModalState || buyModalState.submitting) return;
   const { snapshot, qty } = buyModalState;
   hideBuyModalError();
 
-  // Strip the data URL - Worker doesn't need it (it's only for the modal).
+  // The full-size data URL is only for the modal. The order gets a smaller
+  // copy (see labelImageForOrder) so the Worker can attach the label picture
+  // to the Shopify order, which is what puts it on the job in Airtable.
   const { imageDataUrl, ...packForWire } = snapshot;
+  const orderImage = labelImageForOrder();
 
   // Packs already in the cart check out together with this one. The cart is
   // only emptied once Shopify has the order, so a failed try changes nothing.
-  let payload = { pack: packForWire, quantity: qty };
+  // (Cart packs added earlier carry no label picture, only this one does.)
+  let payload = { pack: orderImage ? { ...packForWire, imageDataUrl: orderImage } : packForWire, quantity: qty };
   let usedCart = false;
   if (CART_ENABLED && loadCart().length) {
     const all = cartWithPack(loadCart(), packForWire, qty, '');
