@@ -933,29 +933,7 @@ async function handleCreateDraftOrder(request, env, origin) {
     // label image. Property name is prefixed with underscore so Shopify
     // hides it from the customer's order confirmation; merchant only.
     try {
-      const packSpec = {
-        v: 1,
-        c: pack.string_count || pack.strings.length,
-        s: pack.scale,
-        t: pack.tuning || '',
-        st: pack.strings.map((s) => ({
-          n: s.string_num,
-          no: s.note,
-          g: s.gauge_display || (typeof s.gauge === 'number' ? String(s.gauge) : s.gauge),
-          ty: s.type || 'wound',
-          t: s.tension_lbs,
-          pn: s.part_number || '',
-        })),
-        // Label-info text the customer entered - drives the banner.
-        n: pack.label_name || '',
-        gt: pack.label_guitar || '',
-        bn: pack.label_band || '',
-      };
-      // btoa expects Latin-1; pass through encodeURIComponent + escape to
-      // handle any UTF-8 chars in tuning names safely.
-      const json = JSON.stringify(packSpec);
-      const b64 = btoa(unescape(encodeURIComponent(json)));
-      const labelUrl = `https://strings.roscoguitars.com/?print=${encodeURIComponent(b64)}`;
+      const labelUrl = buildPackPrintUrl(pack);
       properties.push({ name: '_Pack Label (print)', value: labelUrl });
     } catch (_e) {
       // Non-fatal - order still works without the deep link.
@@ -1078,6 +1056,38 @@ async function handleCreateDraftOrder(request, env, origin) {
   );
 }
 
+// Builds the "print mode" deep link for a pack: the whole pack spec (count,
+// scale, tuning, per-string note/gauge/type/tension/part, label text) encoded
+// into ?print=<base64>. Opening it lands straight on the label with Print/Save.
+// Used on Shopify order lines (_Pack Label (print)) and on Airtable jobs
+// (Pack Label Link, written by /add-to-job) so a pack can always be re-printed
+// exactly as it was built, with or without a guitar on the job.
+function buildPackPrintUrl(pack) {
+  const packSpec = {
+    v: 1,
+    c: pack.string_count || pack.strings.length,
+    s: pack.scale,
+    t: pack.tuning || '',
+    st: pack.strings.map((s) => ({
+      n: s.string_num,
+      no: s.note,
+      g: s.gauge_display || (typeof s.gauge === 'number' ? String(s.gauge) : s.gauge),
+      ty: s.type || 'wound',
+      t: s.tension_lbs,
+      pn: s.part_number || '',
+    })),
+    // Label-info text entered in the tool - drives the banner.
+    n: pack.label_name || '',
+    gt: pack.label_guitar || '',
+    bn: pack.label_band || '',
+  };
+  // btoa expects Latin-1; pass through encodeURIComponent + escape to
+  // handle any UTF-8 chars in tuning names safely.
+  const json = JSON.stringify(packSpec);
+  const b64 = btoa(unescape(encodeURIComponent(json)));
+  return `${TOOL_URL}?print=${encodeURIComponent(b64)}`;
+}
+
 // ---- Add a built string pack to an Airtable Guitar Job (/add-to-job) ----
 const AT_BASE = 'appB5AOWKFwyj52WM';
 const AT_JOBS = 'tblk4CXNS4cRWmwJw';
@@ -1089,6 +1099,7 @@ const AT_F = {
   custom:  'fldma6QzMGisAdsav',  // Custom Strings Used (link -> String Inventory; drives deduction)
   price:   'fldtpvACk9Y6bDs0S',  // Pack Price (currency) -> drives Strings Charge on the invoice
   image:   'fldCkNJZUzgJGHByS',  // Strings Installed (Image) (attachment, report pack image)
+  print:   'fld7CgZkzxsL0M6st',  // Pack Label Link (url) -> re-open this exact pack in print mode
 };
 
 async function handleAddToJob(request, env, origin) {
@@ -1130,6 +1141,8 @@ async function handleAddToJob(request, env, origin) {
   fields[AT_F.custom]  = linkIds;          // [] clears it if nothing matched
   fields[AT_F.price]   = (typeof pack.price === 'number' && pack.price > 0) ? pack.price : null;  // blank for BYO/unpriced
   if (pack.imageDataUrl) fields[AT_F.image] = []; // clear, re-upload below
+  // Print link: best effort, never blocks the save.
+  try { fields[AT_F.print] = buildPackPrintUrl(pack); } catch (_) {}
   let jobRec;
   try {
     const r = await fetch(`https://api.airtable.com/v0/${AT_BASE}/${AT_JOBS}/${job}`, {
