@@ -1115,7 +1115,8 @@ async function handleAddToJob(request, env, origin) {
 
   // low -> high == lowest pitch first == highest string_num first
   const ordered = [...pack.strings].sort((a, b) => (b.string_num || 0) - (a.string_num || 0));
-  const fmtGauge = (g) => { const n = parseInt(String(g).replace(/[^0-9]/g, ''), 10); return isNaN(n) ? String(g) : '.' + String(n).padStart(3, '0'); };
+  // The tool sends thousandths ("46", "9.5", "135T"). Half gauges need 4 places: 9.5 -> .0095, not .095.
+  const fmtGauge = (g) => { const v = parseFloat(String(g)); if (isNaN(v) || v <= 0) return String(g); const thou = Math.round((v < 1 ? v * 1000 : v) * 10) / 10; return (thou / 1000).toFixed(thou % 1 ? 4 : 3).replace(/^0/, ''); };
   const gauges  = ordered.map(s => fmtGauge(s.gauge)).join(' ');
   const tension = ordered.map(s => (s.tension_lbs != null ? s.tension_lbs : '')).join(' ').trim();
   const partsTxt = ordered.map(s => s.part_number || '').join(' ').trim();
