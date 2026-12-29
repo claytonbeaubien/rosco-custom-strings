@@ -1937,7 +1937,10 @@ function snapshotPackForJob(){
     part_number: isBassInstrument() ? (s.part || bassRecommendedPart(s.gauge, scaleForString(s.string_num, total))) : guitarPart(s.gauge, s.type),
     tension_lbs: typeof s.tension_lbs === 'number' ? Math.round(s.tension_lbs * 10) / 10 : null,
   }));
-  return { tuning: tuningDisplay, scale, string_count: stringCount, instrument: isBassInstrument() ? 'bass' : 'guitar', strings, price: calcPackTotal().total, imageDataUrl };
+  // Label-info text rides along so the job's Pack Label Link reprints the banner as built.
+  const lbl = id => (document.getElementById(id)?.value || '').trim();
+  return { tuning: tuningDisplay, scale, string_count: stringCount, instrument: isBassInstrument() ? 'bass' : 'guitar', strings, price: calcPackTotal().total, imageDataUrl,
+    label_name: lbl('name-input'), label_guitar: lbl('band-input'), label_band: lbl('band2-input') };
 }
 async function onAddToJobClick(){
   if(!JOB_ID) return;
