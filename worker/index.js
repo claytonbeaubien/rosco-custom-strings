@@ -132,6 +132,12 @@ export default {
     // the service-report button + QR, so there's no Origin header and it's a GET -
     // it must answer before the origin allowlist and POST-only guards below. It
     // never returns job data in the body; it only 302-redirects to the calculator.
+    // Pack label pictures saved at checkout: GET /label/<id>.png. Public and
+    // read-only, hit by Airtable when Make attaches the picture to the job.
+    if (request.method === 'GET' && path.startsWith('/label/')) {
+      return handlePackLabelImage(path, env);
+    }
+
     if (request.method === 'GET' && path.startsWith('/r/')) {
       // /r/<JOB#>/guitar.jpg and /r/<JOB#>/pack.jpg serve that job's photos for
       // the reminder emails (Airtable attachment links expire, these do not).
@@ -459,6 +465,37 @@ async function handleReorderImage(jobNum, kind, env) {
   } catch {
     return blankImage();
   }
+}
+
+// ---- Pack label pictures (KV: PACK_LABELS) -----------------------------
+// The picture is stored under a random id and served back at /label/<id>.png.
+// Airtable copies it when it is attached to a job, so 180 days is plenty.
+const LABEL_IMAGE_BASE = 'https://rosco-scale-lookup.clayton-18a.workers.dev/label/';
+const LABEL_IMAGE_TTL = 60 * 60 * 24 * 180;
+
+async function storePackLabel(dataUrl, env) {
+  if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/png;base64,')) return null;
+  let bytes;
+  try {
+    bytes = Uint8Array.from(atob(dataUrl.slice(dataUrl.indexOf(',') + 1)), (c) => c.charCodeAt(0));
+  } catch (_e) {
+    return null;
+  }
+  if (bytes.length === 0 || bytes.length > 2 * 1024 * 1024) return null;
+  const id = crypto.randomUUID().replace(/-/g, '');
+  await env.PACK_LABELS.put(`label:${id}`, bytes, { expirationTtl: LABEL_IMAGE_TTL });
+  return `${LABEL_IMAGE_BASE}${id}.png`;
+}
+
+async function handlePackLabelImage(path, env) {
+  const m = path.match(/^\/label\/([a-f0-9]{32})\.png$/);
+  if (!m || !env.PACK_LABELS) return new Response('Not found', { status: 404 });
+  const bytes = await env.PACK_LABELS.get(`label:${m[1]}`, 'arrayBuffer');
+  if (!bytes) return new Response('Not found', { status: 404 });
+  return new Response(bytes, {
+    status: 200,
+    headers: { 'Content-Type': 'image/png', 'Cache-Control': 'public, max-age=31536000, immutable' },
+  });
 }
 
 // ---- Shopify Files: upload pack label image ---------------------------
@@ -910,21 +947,18 @@ async function handleCreateDraftOrder(request, env, origin) {
       properties.push({ name: '_Part Numbers (low to high)', value: partList });
     }
 
-    // Upload the rendered pack label canvas (PNG) to Shopify Files and add
-    // its public CDN URL as a customer-visible `Pack Label` property. This
-    // is a best-effort upload: failure (network blip, image too large, etc)
-    // returns null and we just skip the property - the order still goes
-    // through. Cap added at the helper to avoid wedging checkout on huge
-    // images. Cost: 3-4 GraphQL calls + 1 multipart upload ≈ 1-3s per order.
-    if (pack.imageDataUrl) {
+    // Keep a copy of the label picture and put its link on the line as a
+    // hidden property (underscore = merchant only). Make reads it and attaches
+    // the picture to the job in Airtable, so an online order shows its pack
+    // image the same way an in-shop one does. Best effort: a failure here
+    // never blocks the order. (Replaced the Shopify Files upload 2026-12-29;
+    // that upload was returning nothing.)
+    if (pack.imageDataUrl && env.PACK_LABELS) {
       try {
-        const labelImageUrl = await uploadPackLabelToShopify(pack.imageDataUrl, accessToken);
-        if (labelImageUrl) {
-          properties.push({ name: 'Pack Label', value: labelImageUrl });
-        }
+        const labelImageUrl = await storePackLabel(pack.imageDataUrl, env);
+        if (labelImageUrl) properties.push({ name: '_Pack Label Image', value: labelImageUrl });
       } catch (_e) {
-        // Defensive - helper already swallows its own errors, but belt-and-
-        // suspenders: never let an image upload glitch kill the order.
+        // Never let a picture glitch kill the order.
       }
     }
 
