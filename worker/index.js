@@ -1198,8 +1198,24 @@ async function handleAddToJob(request, env, origin) {
     } catch (_) {}
   }
 
+  // A string-pack sale (Record Type = Product Sale) deducts stock the moment the
+  // pack is on the job, the same as an online order: tick Deduct Inventory and
+  // the Airtable "Deduct Strings" automation does the rest (and returns the
+  // stock if the tick is later removed). Service jobs are left alone; their
+  // strings are deducted at close-out. Added 2026-12-29.
+  let deductTicked = false;
+  if (jobRec && jobRec.fields && jobRec.fields['Record Type'] === 'Product Sale' && !jobRec.fields['Deduct Inventory'] && linkIds.length > 0) {
+    try {
+      const dr = await fetch(`https://api.airtable.com/v0/${AT_BASE}/${AT_JOBS}/${job}`, {
+        method: 'PATCH', headers: atHeaders,
+        body: JSON.stringify({ fields: { fld4m76zWf436T8RW: true } }),  // Deduct Inventory
+      });
+      deductTicked = dr.ok;
+    } catch (_) {}
+  }
+
   const jobName = (jobRec && jobRec.fields && jobRec.fields['Job #']) || '';
-  return jsonResponse({ ok: true, job_name: jobName, linked: linkIds.length }, 200, origin);
+  return jsonResponse({ ok: true, job_name: jobName, linked: linkIds.length, deduct_ticked: deductTicked }, 200, origin);
 }
 
 // ---- EverTune routing plan to an Airtable Guitar Job (/evertune-to-job) ----
