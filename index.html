@@ -1759,6 +1759,19 @@ const REORDER_REF = (() => {
   const r = (new URLSearchParams(location.search).get('ref') || '').trim();
   return r || null;
 })();
+// A discount code carried by an email button (&code=...). It goes to the Worker
+// with the order, which puts it on the checkout if it is one it knows. Kept for
+// this tab only, because a re-order link is trimmed to ?ref= after it loads.
+const PROMO_CODE = (() => {
+  if(JOB_ID) return '';
+  const clean = v => /^[A-Z0-9_-]{3,30}$/.test(v) ? v : '';
+  let c = clean((new URLSearchParams(location.search).get('code') || '').trim().toUpperCase());
+  try {
+    if(c) sessionStorage.setItem('roscoPromoCode', c);
+    else c = clean(sessionStorage.getItem('roscoPromoCode') || '');
+  } catch(_){}
+  return c;
+})();
 // Pre-select string count + scale + tuning from the URL. Job mode: the Airtable
 // Build String Pack button passes &sc=<scale> and &tn=<tuning>, where tuning is
 // "Name - N" (N = string count), e.g. "Drop C - 6". Re-order mode: the service
@@ -2029,6 +2042,13 @@ function onBuyClick() {
 
 let buyModalState = null;
 
+// "Your code comes off at checkout" line, only when an email link brought one.
+function showPromoNote(id) {
+  const el = document.getElementById(id);
+  el.textContent = PROMO_CODE ? `Your code ${PROMO_CODE} comes off at checkout.` : '';
+  el.style.display = PROMO_CODE ? '' : 'none';
+}
+
 function openBuyModal(snapshot) {
   buyModalState = { snapshot, qty: 1, submitting: false };
   document.getElementById('buy-modal-image').src = snapshot.imageDataUrl || '';
@@ -2038,6 +2058,7 @@ function openBuyModal(snapshot) {
   updateBuyModalTotal();
   hideBuyModalError();
   setBuyModalSubmitting(false);
+  showPromoNote('buy-modal-promo');
   document.getElementById('buy-modal-backdrop').classList.add('is-open');
 }
 
@@ -2122,7 +2143,7 @@ async function postDraftOrder(payload) {
     res = await fetch(`${WORKER_BASE_URL}/create-draft-order`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(PROMO_CODE ? { ...payload, promo_code: PROMO_CODE } : payload),
     });
     data = await res.json().catch(() => ({}));
   } catch (err) {
@@ -2348,6 +2369,7 @@ function openCartModal(note) {
     note || 'Everything here goes through one checkout, with one shipping charge.';
   hideCartModalError();
   renderCartModal();
+  showPromoNote('cart-modal-promo');
   document.getElementById('cart-modal-backdrop').classList.add('is-open');
 }
 
@@ -4021,6 +4043,7 @@ window.applyPackForPrintMode = function(spec) {
       <span class="buy-modal-label">Total <span style="font-weight:500;color:#888">(before shipping &amp; tax)</span></span>
       <span class="buy-modal-total" id="buy-modal-total">-</span>
     </div>
+    <div id="buy-modal-promo" style="display:none;margin-top:10px;color:#0f6f64;font-size:14px;font-weight:600"></div>
     <div class="buy-modal-error" id="buy-modal-error" role="alert"></div>
     <div class="buy-modal-actions">
       <button class="buy-modal-cancel" type="button" id="buy-modal-cancel" onclick="closeBuyModal()">Cancel</button>
@@ -4040,6 +4063,7 @@ window.applyPackForPrintMode = function(spec) {
       <span class="buy-modal-label">Total <span style="font-weight:500;color:#888">(before shipping &amp; tax)</span></span>
       <span class="buy-modal-total" id="cart-modal-total">-</span>
     </div>
+    <div id="cart-modal-promo" style="display:none;margin-top:10px;color:#0f6f64;font-size:14px;font-weight:600"></div>
     <div class="buy-modal-error" id="cart-modal-error" role="alert"></div>
     <div class="buy-modal-actions">
       <button class="buy-modal-cancel" type="button" id="cart-modal-close" onclick="closeCartModal()">Build another pack</button>

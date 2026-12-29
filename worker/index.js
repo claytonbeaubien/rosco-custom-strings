@@ -58,6 +58,22 @@ const SHOPIFY_SHOP_DOMAIN = 'jaubtg-0b.myshopify.com';
 const SHOPIFY_API_VERSION = '2026-04';
 // Most different packs allowed on one draft order (the tool's cart).
 const MAX_CART_PACKS = 10;
+// Codes an email link may carry (?code=...). The tool passes the code along and
+// it goes on the draft order before checkout opens, so the client has nothing to
+// type. Only codes listed here are accepted. When the packs come to no more than
+// coversUpTo, the free shipping code goes on too, so a fully covered order is
+// $0.00 whichever regular shipping option is picked. A dearer order gets the
+// first code only and pays the difference plus shipping.
+const PROMO_CODES = {
+  ROSCOSTRINGS: { coversUpTo: 30, shippingCode: 'ROSCOSHIP' },
+};
+function promoCodesForOrder(raw, cart) {
+  const code = typeof raw === 'string' ? raw.trim().toUpperCase() : '';
+  if (!Object.hasOwn(PROMO_CODES, code)) return [];
+  const promo = PROMO_CODES[code];
+  const cents = cart.reduce((sum, { pack, qty }) => sum + Math.round(pack.price * 100) * qty, 0);
+  return cents <= promo.coversUpTo * 100 ? [code, promo.shippingCode] : [code];
+}
 
 // Variant ID of the "Custom String Pack" Shopify product. NOT currently
 // wired into the line item below - see comment there for why. Kept here
@@ -1064,9 +1080,11 @@ async function handleCreateDraftOrder(request, env, origin) {
   // Let the customer type a discount code at checkout. Draft orders default to
   // codes OFF, and the REST create call has no reliable switch for it, so flip it
   // with one GraphQL update. Non-fatal: if it fails the checkout still works,
-  // just without the code box.
-  try {
-    await fetch(`https://${SHOPIFY_SHOP_DOMAIN}/admin/api/${SHOPIFY_API_VERSION}/graphql.json`, {
+  // just without the code box. A code from the email link goes on in the same
+  // update; if Shopify refuses it, the box is still switched on without it.
+  let promoCodes = promoCodesForOrder(body.promo_code, cart);
+  const updateDraft = async (input) => {
+    const res = await fetch(`https://${SHOPIFY_SHOP_DOMAIN}/admin/api/${SHOPIFY_API_VERSION}/graphql.json`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Shopify-Access-Token': accessToken },
       body: JSON.stringify({
@@ -1075,16 +1093,26 @@ async function handleCreateDraftOrder(request, env, origin) {
         }`,
         variables: {
           id: `gid://shopify/DraftOrder/${draftOrderId}`,
-          input: { allowDiscountCodesInCheckout: true },
+          input,
         },
       }),
     });
+    const out = await res.json();
+    return res.ok && !out.errors && !out.data?.draftOrderUpdate?.userErrors?.length;
+  };
+  try {
+    const withCodes = promoCodes.length > 0 &&
+      await updateDraft({ allowDiscountCodesInCheckout: true, discountCodes: promoCodes }).catch(() => false);
+    if (!withCodes) {
+      promoCodes = [];
+      await updateDraft({ allowDiscountCodesInCheckout: true });
+    }
   } catch (_e) {
     // ignore - see note above
   }
 
   return jsonResponse(
-    { invoice_url: invoiceUrl, draft_order_id: draftOrderId },
+    { invoice_url: invoiceUrl, draft_order_id: draftOrderId, discount_codes: promoCodes },
     200,
     origin
   );
