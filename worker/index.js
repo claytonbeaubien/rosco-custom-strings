@@ -1215,8 +1215,9 @@ async function readStock(env) {
 }
 
 // ---- Guitar and band choices for a job's pack label (/job-labels) ----
-// Request { job: "recXXXX" } -> { guitars: [names], bands: [names] } for that
-// job's own client, nobody else's. The job's record id is the key, same as
+// Request { job: "recXXXX" } -> { guitars: [names], bands: [names], saved: the pack
+// already on the job, setups: each guitar's scale, tuning and last strings } for
+// that job's own client, nobody else's. The job's record id is the key, same as
 // /add-to-job: it only ever appears in Clayton's Airtable button link.
 const AT_CLIENTS = 'tblSgO6b3tVrYC1Gj';
 const JOB_CLIENT = 'fldgIQvI5ecAGVBYu';       // Guitar Jobs: Client (link)
@@ -1237,16 +1238,81 @@ function splitBands(text) {
   return out;
 }
 
-async function readJobClient(job, env) {
-  const get = async (table, id) => {
-    const r = await fetch(`https://api.airtable.com/v0/${AT_BASE}/${table}/${id}?returnFieldsByFieldId=true`,
-      { headers: { Authorization: `Bearer ${env.AIRTABLE_TOKEN}` } });
-    if (!r.ok) throw new Error('airtable ' + r.status);
-    return (await r.json()).fields || {};
-  };
-  const clientId = ((await get(AT_JOBS, job))[JOB_CLIENT] || [])[0];
+async function atGet(path, env) {
+  const r = await fetch(`https://api.airtable.com/v0/${AT_BASE}/${path}`, { headers: { Authorization: `Bearer ${env.AIRTABLE_TOKEN}` } });
+  if (!r.ok) throw new Error('airtable ' + r.status);
+  return r.json();
+}
+
+async function readJobClient(job, env, jobFields) {
+  const get = async (table, id) => (await atGet(`${table}/${id}?returnFieldsByFieldId=true`, env)).fields || {};
+  const clientId = ((jobFields || await get(AT_JOBS, job))[JOB_CLIENT] || [])[0];
   if (!clientId) return null;
   return { id: clientId, fields: await get(AT_CLIENTS, clientId) };
+}
+
+// Extra fields for opening the tool with the right pack already loaded.
+const JOB_F = {
+  num: 'fldia4TUjikFLvlG9',          // Job # ("S305")
+  guitar: 'fldImIEl9lWATDJQC',       // Guitar (link)
+  type: 'fldVACD1c8wXoUBGq',         // Record Type
+  saleStatus: 'fldGlGTFYE4BF5Aqm',   // Sale Status
+  deduct: 'fld4m76zWf436T8RW',       // Deduct Inventory (tick)
+  deducted: 'fldXmC4OAdoNq0pJA',     // Stock Deducted
+  deductedOn: 'fldJLnlmVIDm7wBua',   // Strings Deducted On (stamped by the Deduct Strings automation)
+  stockRows: 'fldtl01lE57eyvg7j',    // String Transactions
+  shopifyId: 'fldwd5UqzXcssV8NO',    // Shopify Order ID
+  invoiceId: 'fldhVNGVY9mAua9hC',    // Quickbooks Invoice ID
+};
+const CLIENT_GUITAR_LINKS = 'fldd8QkXqjOD6OA9q';  // Clients: Guitars (link)
+const CLIENT_JOBS = 'fld8fZ4OKgn4JBFP9';          // Clients: Job History (link)
+const AT_GUITARS = 'tblsqOR6nMQbNdb6V';
+const GUITAR_F = {
+  name: 'fldonCYWOwrCQ3mLi',        // Make - Model
+  scale: 'fldVWBOpXEMb0fZmn',       // Scale Length
+  otherScale: 'fldSbiFDsG6CAKeXB',  // Other Scale Length
+  tuning: 'fldk6utRLAs1b6s4K',      // Tuning (link; its name reads "Drop B - 4")
+  notes: 'fldLhhwthBMIG7bk0',       // Tuning Notes, low to high
+};
+
+const selectName = (v) => String((v && v.name) || v || '');
+const oneLine = (v) => String(v == null ? '' : v).replace(/\s+/g, ' ').trim();
+
+// The pack held in a Pack Label Link (the reverse of buildPackPrintUrl), or null.
+function readPrintSpec(link) {
+  try {
+    const u = new URL(String(link || ''));
+    const spec = JSON.parse(decodeURIComponent(escape(atob(decodeURIComponent(u.searchParams.get('print'))))));
+    if (spec.v !== 1 || !Array.isArray(spec.st) || !spec.st.length) return null;
+    if (!spec.n) spec.n = oneLine(u.searchParams.get('cl'));
+    return spec;
+  } catch (_) { return null; }
+}
+
+// What a job has on it: the saved pack from its label link when there is one,
+// otherwise the gauges and parts text. null when there are no strings on the job.
+function savedPackOf(f) {
+  const gauges = oneLine(f[AT_F.gauges]);
+  const spec = readPrintSpec(f[AT_F.print]);
+  if (!gauges && !spec) return null;
+  const parts = oneLine(f[AT_F.parts]);
+  // The link only counts while it still describes the strings on the job.
+  const low = spec ? [...spec.st].sort((a, b) => b.n - a.n) : [];
+  const agrees = spec && (!gauges || sameGauges(gauges, low.map((s) => s.g).join(' ')));
+  return { gauges: gauges || low.map((s) => s.g).join(' '), parts, spec: agrees ? spec : null };
+}
+
+// ".135 .095" and "135T 95" are the same strings.
+function sameGauges(a, b) {
+  const thou = (t) => oneLine(t).split(' ').map((g) => { const v = parseFloat(g); return Math.round((v < 1 ? v * 1000 : v) * 10); }).join();
+  return thou(a) === thou(b);
+}
+
+async function readByIds(table, ids, fields, extra, env) {
+  if (!ids.length) return [];
+  const q = `returnFieldsByFieldId=true&pageSize=100${extra}` + fields.map((f) => `&fields%5B%5D=${f}`).join('') +
+    `&filterByFormula=${encodeURIComponent(`OR(${ids.map((id) => `RECORD_ID()='${id}'`).join(',')})`)}`;
+  return (await atGet(`${table}?${q}`, env)).records || [];
 }
 
 async function handleJobLabels(request, env, origin) {
@@ -1256,14 +1322,53 @@ async function handleJobLabels(request, env, origin) {
   if (!/^rec[A-Za-z0-9]{14}$/.test(job)) return jsonResponse({ error: 'Bad job id.' }, 400, origin);
   if (!env.AIRTABLE_TOKEN) return jsonResponse({ error: 'Worker missing AIRTABLE_TOKEN.' }, 500, origin);
   try {
-    const client = await readJobClient(job, env);
-    const names = ((client && client.fields[CLIENT_GUITARS]) || [])
-      .map((g) => String(g || '').replace(/\s+/g, ' ').trim()).filter((g) => /[a-z0-9]/i.test(g));
-    return jsonResponse({ guitars: [...new Set(names)], bands: client ? splitBands(client.fields[CLIENT_BAND]) : [] }, 200, origin);
+    const jf = (await atGet(`${AT_JOBS}/${job}?returnFieldsByFieldId=true`, env)).fields || {};
+    const client = await readJobClient(job, env, jf);
+    const cf = client ? client.fields : {};
+    const names = (cf[CLIENT_GUITARS] || []).map(oneLine).filter((g) => /[a-z0-9]/i.test(g));
+    // Each guitar's setup and last strings are extras: the names still come back without them.
+    let setups = [];
+    try { setups = await readGuitarSetups(job, jf, cf, env); } catch (err) { console.error('guitar setups failed', String(err).slice(0, 200)); }
+    const saved = savedPackOf(jf);
+    return jsonResponse({
+      guitars: [...new Set(names)],
+      bands: splitBands(cf[CLIENT_BAND]),
+      job_name: oneLine(jf[JOB_F.num]),
+      job_guitar: (jf[JOB_F.guitar] || [])[0] || '',
+      // built = the strings are linked for stock, so a matching pack only needs its label saved
+      saved: saved && { ...saved, built: (jf[AT_F.custom] || []).length > 0 },
+      setups,
+    }, 200, origin);
   } catch (err) {
     console.error('job labels failed', String(err).slice(0, 200));
     return jsonResponse({ error: 'Could not read the job.' }, 502, origin);
   }
+}
+
+// [{ id, name, scale, tuning: "Drop B - 4", notes, last: { job, gauges, parts, spec } | null }]
+// for each of the client's guitars. "last" is the newest pack built for that
+// guitar on another job: the job's own guitar, or the guitar named on its label.
+async function readGuitarSetups(job, jf, cf, env) {
+  const guitarIds = [...new Set([...(jf[JOB_F.guitar] || []), ...(cf[CLIENT_GUITAR_LINKS] || [])])].slice(-60);
+  const jobIds = (cf[CLIENT_JOBS] || []).filter((id) => id !== job).slice(-100);
+  const [guitars, jobs] = await Promise.all([
+    // String format so the linked tuning comes back as its name, not a record id.
+    readByIds(AT_GUITARS, guitarIds, Object.values(GUITAR_F), '&cellFormat=string&timeZone=America/Vancouver&userLocale=en-ca', env),
+    readByIds(AT_JOBS, jobIds, [JOB_F.num, JOB_F.guitar, AT_F.gauges, AT_F.parts, AT_F.print], '', env),
+  ]);
+  const packs = jobs.map((r) => ({ at: r.createdTime || '', guitar: (r.fields[JOB_F.guitar] || [])[0], num: oneLine(r.fields[JOB_F.num]), pack: savedPackOf(r.fields) }))
+    .filter((p) => p.pack).sort((a, b) => (a.at < b.at ? 1 : -1));
+  return guitars.map((g) => {
+    const v = (k) => oneLine(g.fields[GUITAR_F[k]]);
+    const name = v('name');
+    const last = packs.find((p) => (p.guitar ? p.guitar === g.id : !!name && p.pack.spec && oneLine(p.pack.spec.gt) === name));
+    return {
+      id: g.id, name,
+      scale: /\d/.test(v('scale')) ? v('scale') : (v('otherScale') || v('scale')),
+      tuning: v('tuning'), notes: v('notes'),
+      last: last ? { job: last.num, ...last.pack } : null,
+    };
+  }).filter((g) => /[a-z0-9]/i.test(g.name));
 }
 
 // A band typed on the label that the client doesn't have yet is added to their
@@ -1306,10 +1411,32 @@ async function handleAddToJob(request, env, origin) {
   const tension = ordered.map(s => (s.tension_lbs != null ? s.tension_lbs : '')).join(' ').trim();
   const partsTxt = ordered.map(s => s.part_number || '').join(' ').trim();
 
+  // What is on the job now? The same strings again = only the label is saved.
+  // Different strings = the tool has to ask first (replace: true), so a wrong
+  // pack can't quietly take the place of a good one. Added 2026-12-30.
+  let jf;
+  try { jf = (await atGet(`${AT_JOBS}/${job}?returnFieldsByFieldId=true`, env)).fields || {}; }
+  catch (e) { return jsonResponse({ error: 'Could not read the job, so nothing was saved. Try again.' }, 502, origin); }
+  const saved = savedPackOf(jf);
+  const same = !!saved && sameGauges(saved.gauges, gauges) && (!saved.parts || saved.parts === partsTxt);
+  const labelOnly = same && (jf[AT_F.custom] || []).length > 0;
+  if (saved && !same && body.replace !== true) {
+    const num = oneLine(jf[JOB_F.num]) || 'This job';
+    const bits = [`${num} already has a different pack on it: ${saved.gauges}.`];
+    if (jf[JOB_F.deducted]) {
+      bits.push(jf[JOB_F.deductedOn] && (jf[JOB_F.stockRows] || []).length
+        ? 'Those strings are already out of stock. If you replace them, the old ones go back into stock and the new ones come out.'
+        : "Its strings were taken out of stock by hand, so stock won't correct itself if you replace them.");
+    }
+    if (jf[JOB_F.shopifyId]) bits.push("This is an online order. What they paid doesn't change.");
+    if (jf[JOB_F.invoiceId]) bits.push("It's already invoiced. The invoice doesn't change.");
+    return jsonResponse({ error: bits.join(' ') + ' Nothing was saved.', needs_replace: true, message: bits.join(' ') }, 409, origin);
+  }
+
   // Match each part number -> String Inventory record (Item Name == part #).
   // Distinct parts only; the Invoice & Deduct automation handles quantity.
   const linkIds = [];
-  for (const p of [...new Set(ordered.map(s => s.part_number).filter(Boolean))]) {
+  for (const p of labelOnly ? [] : [...new Set(ordered.map(s => s.part_number).filter(Boolean))]) {
     try {
       const url = `https://api.airtable.com/v0/${AT_BASE}/${AT_INV}?maxRecords=1&filterByFormula=` +
         encodeURIComponent(`{Item Name}='${String(p).replace(/'/g, "\\'")}'`);
@@ -1321,11 +1448,14 @@ async function handleAddToJob(request, env, origin) {
 
   // Write the spec back to the job (overwrite). Clear the image so the new one is the only one.
   const fields = {};
-  fields[AT_F.gauges]  = gauges;
   fields[AT_F.tension] = tension;
-  fields[AT_F.parts]   = partsTxt;
-  fields[AT_F.custom]  = linkIds;          // [] clears it if nothing matched
-  fields[AT_F.price]   = (typeof pack.price === 'number' && pack.price > 0) ? pack.price : null;  // blank for BYO/unpriced
+  if (!labelOnly) {
+    fields[AT_F.gauges]  = gauges;
+    fields[AT_F.parts]   = partsTxt;
+    fields[AT_F.custom]  = linkIds;          // [] clears it if nothing matched
+    // Blank for BYO/unpriced. An online order keeps the price the customer paid.
+    if (!(jf[JOB_F.shopifyId] && jf[AT_F.price])) fields[AT_F.price] = (typeof pack.price === 'number' && pack.price > 0) ? pack.price : null;
+  }
   if (pack.imageDataUrl) fields[AT_F.image] = []; // clear, re-upload below
   // Print link: best effort, never blocks the save.
   try { fields[AT_F.print] = buildPackPrintUrl(pack); } catch (_) {}
@@ -1355,7 +1485,7 @@ async function handleAddToJob(request, env, origin) {
   // stock if the tick is later removed). Service jobs are left alone; their
   // strings are deducted at close-out. Added 2026-12-29.
   let deductTicked = false;
-  if (jobRec && jobRec.fields && jobRec.fields['Record Type'] === 'Product Sale' && !jobRec.fields['Deduct Inventory'] && linkIds.length > 0) {
+  if (jobRec && jobRec.fields && jobRec.fields['Record Type'] === 'Product Sale' && !jobRec.fields['Deduct Inventory'] && !/^cancel/i.test(selectName(jf[JOB_F.saleStatus])) && linkIds.length > 0) {
     try {
       const dr = await fetch(`https://api.airtable.com/v0/${AT_BASE}/${AT_JOBS}/${job}`, {
         method: 'PATCH', headers: atHeaders,
@@ -1365,9 +1495,10 @@ async function handleAddToJob(request, env, origin) {
     } catch (_) {}
   }
 
+  // (linkIds is empty for a label-only save, so that never touches stock.)
   const jobName = (jobRec && jobRec.fields && jobRec.fields['Job #']) || '';
   const bandSaved = await rememberBand(job, pack.label_band, env);
-  return jsonResponse({ ok: true, job_name: jobName, linked: linkIds.length, deduct_ticked: deductTicked, band_saved: bandSaved }, 200, origin);
+  return jsonResponse({ ok: true, job_name: jobName, label_only: labelOnly, linked: linkIds.length, deduct_ticked: deductTicked, band_saved: bandSaved }, 200, origin);
 }
 
 // ---- EverTune routing plan to an Airtable Guitar Job (/evertune-to-job) ----
