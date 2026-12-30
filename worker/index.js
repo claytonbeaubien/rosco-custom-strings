@@ -183,6 +183,9 @@ export default {
     if (path === '/add-to-job') {
       return handleAddToJob(request, env, origin);
     }
+    if (path === '/job-labels') {
+      return handleJobLabels(request, env, origin);
+    }
     if (path === '/stock') {
       return handleStock(env, origin);
     }
@@ -1211,6 +1214,79 @@ async function readStock(env) {
   return stock;
 }
 
+// ---- Guitar and band choices for a job's pack label (/job-labels) ----
+// Request { job: "recXXXX" } -> { guitars: [names], bands: [names] } for that
+// job's own client, nobody else's. The job's record id is the key, same as
+// /add-to-job: it only ever appears in Clayton's Airtable button link.
+const AT_CLIENTS = 'tblSgO6b3tVrYC1Gj';
+const JOB_CLIENT = 'fldgIQvI5ecAGVBYu';       // Guitar Jobs: Client (link)
+const CLIENT_BAND = 'fldApPiMw19KpJTVN';      // Clients: Band Name (text, commas between bands)
+const CLIENT_GUITARS = 'fldIDwFaW1t0csNxW';   // Clients: Make - Model (from Guitars)
+const LABEL_TEXT_MAX = 80;
+
+// "Cedar Scent, The Haunting Party " -> two bands. Answers that aren't a band
+// ("too many", "a bunch", "n/a") are dropped. index.html has the same rule.
+const NOT_A_BAND = /^(?:(?:way |far )?too many(?: (?:to (?:list|name|count)|bands?))?|(?:a )?(?:bunch|few|lot|lots|couple)(?: of (?:them|bands?))?|many|multiple|several|various|numerous|some|lots|loads|tons|none|no|nope|nil|null|na|n\/a|not applicable|not (?:in|currently in) (?:a|any) band|no band|tbd|unknown|[^\p{L}\p{N}]*)(?: bands?)?[.!]*$/iu;
+function splitBands(text) {
+  const out = [];
+  for (const raw of String(text || '').split(/[,;\n]+/)) {
+    const b = raw.replace(/\s+/g, ' ').trim();
+    if (!b || NOT_A_BAND.test(b)) continue;
+    if (!out.some((x) => x.toLowerCase() === b.toLowerCase())) out.push(b);
+  }
+  return out;
+}
+
+async function readJobClient(job, env) {
+  const get = async (table, id) => {
+    const r = await fetch(`https://api.airtable.com/v0/${AT_BASE}/${table}/${id}?returnFieldsByFieldId=true`,
+      { headers: { Authorization: `Bearer ${env.AIRTABLE_TOKEN}` } });
+    if (!r.ok) throw new Error('airtable ' + r.status);
+    return (await r.json()).fields || {};
+  };
+  const clientId = ((await get(AT_JOBS, job))[JOB_CLIENT] || [])[0];
+  if (!clientId) return null;
+  return { id: clientId, fields: await get(AT_CLIENTS, clientId) };
+}
+
+async function handleJobLabels(request, env, origin) {
+  let body;
+  try { body = await request.json(); } catch { return jsonResponse({ error: 'Invalid request body.' }, 400, origin); }
+  const job = String((body && body.job) || '');
+  if (!/^rec[A-Za-z0-9]{14}$/.test(job)) return jsonResponse({ error: 'Bad job id.' }, 400, origin);
+  if (!env.AIRTABLE_TOKEN) return jsonResponse({ error: 'Worker missing AIRTABLE_TOKEN.' }, 500, origin);
+  try {
+    const client = await readJobClient(job, env);
+    const names = ((client && client.fields[CLIENT_GUITARS]) || [])
+      .map((g) => String(g || '').replace(/\s+/g, ' ').trim()).filter((g) => /[a-z0-9]/i.test(g));
+    return jsonResponse({ guitars: [...new Set(names)], bands: client ? splitBands(client.fields[CLIENT_BAND]) : [] }, 200, origin);
+  } catch (err) {
+    console.error('job labels failed', String(err).slice(0, 200));
+    return jsonResponse({ error: 'Could not read the job.' }, 502, origin);
+  }
+}
+
+// A band typed on the label that the client doesn't have yet is added to their
+// Band Name, so it is on the list next time. Best effort: returns the name(s)
+// added, or '' when there was nothing new or it didn't save.
+async function rememberBand(job, label, env) {
+  const typed = splitBands(String(label || '').slice(0, LABEL_TEXT_MAX));
+  if (!typed.length) return '';
+  try {
+    const client = await readJobClient(job, env);
+    if (!client) return '';
+    const known = splitBands(client.fields[CLIENT_BAND]);
+    const fresh = typed.filter((b) => !known.some((k) => k.toLowerCase() === b.toLowerCase()));
+    if (!fresh.length) return '';
+    const r = await fetch(`https://api.airtable.com/v0/${AT_BASE}/${AT_CLIENTS}/${client.id}`, {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${env.AIRTABLE_TOKEN}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fields: { [CLIENT_BAND]: [...known, ...fresh].join(', ') } }),
+    });
+    return r.ok ? fresh.join(', ') : '';
+  } catch (_) { return ''; }
+}
+
 async function handleAddToJob(request, env, origin) {
   let body;
   try { body = await request.json(); } catch { return jsonResponse({ error: 'Invalid request body.' }, 400, origin); }
@@ -1290,7 +1366,8 @@ async function handleAddToJob(request, env, origin) {
   }
 
   const jobName = (jobRec && jobRec.fields && jobRec.fields['Job #']) || '';
-  return jsonResponse({ ok: true, job_name: jobName, linked: linkIds.length, deduct_ticked: deductTicked }, 200, origin);
+  const bandSaved = await rememberBand(job, pack.label_band, env);
+  return jsonResponse({ ok: true, job_name: jobName, linked: linkIds.length, deduct_ticked: deductTicked, band_saved: bandSaved }, 200, origin);
 }
 
 // ---- EverTune routing plan to an Airtable Guitar Job (/evertune-to-job) ----

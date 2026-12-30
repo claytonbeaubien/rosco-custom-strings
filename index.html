@@ -687,10 +687,12 @@ html.print-mode .print-banner{display:block;background:#f4f5f7;border:1px solid 
         </div>
         <div class="field">
           <label>Guitar</label>
+          <select id="guitar-pick" style="display:none" onchange="onLabelPick('guitar')"></select>
           <input type="text" id="band-input" placeholder="" oninput="renderLabel()">
         </div>
         <div class="field">
           <label>Band</label>
+          <select id="band-pick" style="display:none" onchange="onLabelPick('band')"></select>
           <input type="text" id="band2-input" placeholder="" oninput="renderLabel()">
         </div>
       </div>
@@ -1822,6 +1824,10 @@ function applyConfigFromURL(){
   }
   const scRaw = (p.get('sc') || '').trim();
   const tnRaw = (p.get('tn') || '').trim();
+  // Job mode: name, guitar and band go on the label even when the job has no
+  // guitar (a string-only sale has no scale or tuning, and stopping below used
+  // to leave its label reading "Custom Set").
+  if(JOB_ID) setUpJobLabels(p);
   if(!scRaw && !tnRaw) return;
   let tuningName = tnRaw, count = null;
   const m = tnRaw.match(/^(.*?)\s*-\s*(\d+)\s*$/);
@@ -1850,10 +1856,13 @@ function applyConfigFromURL(){
     }
   }
   // 4) Label info - Name (client), Guitar (make-model), Band (client's band).
-  const setLabel = (id, v) => { const el = document.getElementById(id); if(el && v){ el.value = v; } };
-  setLabel('name-input',  (p.get('cl') || '').trim());
-  setLabel('band-input',  (p.get('gt') || '').trim());
-  setLabel('band2-input', (p.get('bn') || '').trim());
+  // Job mode did this above, with pick lists.
+  if(!JOB_ID){
+    const setLabel = (id, v) => { const el = document.getElementById(id); if(el && v){ el.value = v; } };
+    setLabel('name-input',  (p.get('cl') || '').trim());
+    setLabel('band-input',  (p.get('gt') || '').trim());
+    setLabel('band2-input', (p.get('bn') || '').trim());
+  }
   onConfigChange();
   // 5) Notes - a custom tuning ("Custom: G G D G C F A D") never matches the
   // dropdown, so the URL also sends &nt=<notes low to high, no octaves>.
@@ -1863,6 +1872,81 @@ function applyConfigFromURL(){
   if(REORDER_REF) forceGaugesFromURL(p.get('g'));
   updateScaleNavBtns();
   updateTuningNavBtns();
+}
+// ── Job mode: guitar and band pick lists on the label ──
+// The job button's link carries the job's own guitar (&gt=) and the client's band
+// text (&bn=, commas between bands). The Worker then fills in the client's other
+// guitars. One choice = already picked; several = pick one or leave it blank.
+// Same band rules as splitBands() in worker/index.js.
+const NOT_A_BAND = /^(?:(?:way |far )?too many(?: (?:to (?:list|name|count)|bands?))?|(?:a )?(?:bunch|few|lot|lots|couple)(?: of (?:them|bands?))?|many|multiple|several|various|numerous|some|lots|loads|tons|none|no|nope|nil|null|na|n\/a|not applicable|not (?:in|currently in) (?:a|any) band|no band|tbd|unknown|[^\p{L}\p{N}]*)(?: bands?)?[.!]*$/iu;
+function splitBands(text){
+  const out = [];
+  String(text || '').split(/[,;\n]+/).forEach(raw => {
+    const b = raw.replace(/\s+/g, ' ').trim();
+    if(!b || NOT_A_BAND.test(b)) return;
+    if(!out.some(x => x.toLowerCase() === b.toLowerCase())) out.push(b);
+  });
+  return out;
+}
+const LABEL_PICKS = {
+  guitar: { sel: 'guitar-pick', input: 'band-input',  many: 'Pick a guitar',  none: 'No guitar on label', touched: false },
+  band:   { sel: 'band-pick',   input: 'band2-input', many: 'Pick a band',    none: 'No band on label',   touched: false },
+};
+const PICK_OTHER = '\u0000other';  // can't clash with a real name
+function fillLabelPick(kind, names, picked){
+  const c = LABEL_PICKS[kind];
+  if(c.touched) return;  // Clayton already chose or typed: leave it alone
+  const sel = document.getElementById(c.sel), input = document.getElementById(c.input);
+  if(!names.length){ sel.style.display = 'none'; input.style.display = ''; input.value = ''; return; }
+  const choice = picked || (names.length === 1 ? names[0] : '');
+  sel.innerHTML = '';
+  const add = (value, text) => sel.add(new Option(text, value));
+  add('', choice ? c.none : c.many);
+  names.forEach(n => add(n, n));
+  add(PICK_OTHER, 'Type another...');
+  sel.value = choice;
+  input.value = choice;
+  sel.style.display = '';
+  input.style.display = 'none';
+  sel.style.borderColor = choice ? '' : '#e08a00';  // still to pick
+}
+function onLabelPick(kind){
+  const c = LABEL_PICKS[kind];
+  const sel = document.getElementById(c.sel), input = document.getElementById(c.input);
+  c.touched = true;
+  sel.style.borderColor = '';
+  sel.options[0].text = c.none;
+  const other = sel.value === PICK_OTHER;
+  input.value = other ? '' : sel.value;
+  input.style.display = other ? '' : 'none';
+  input.style.marginTop = other ? '6px' : '';
+  if(other) input.focus();
+  renderLabel();
+}
+function setUpJobLabels(p){
+  const get = k => (p.get(k) || '').replace(/\s+/g, ' ').trim();
+  const name = document.getElementById('name-input');
+  if(get('cl')) name.value = get('cl');
+  const jobGuitar = /[a-z0-9]/i.test(get('gt')) ? get('gt') : '';
+  const bands = splitBands(p.get('bn'));
+  Object.values(LABEL_PICKS).forEach(c => {
+    document.getElementById(c.input).addEventListener('input', () => { c.touched = true; });
+  });
+  fillLabelPick('guitar', jobGuitar ? [jobGuitar] : [], jobGuitar);
+  fillLabelPick('band', bands, '');
+  renderLabel();
+  // If this fails the lists simply stay at what the link carried.
+  fetch(`${WORKER_BASE_URL}/job-labels`, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ job: JOB_ID }) })
+    .then(r => r.ok ? r.json() : null)
+    .then(d => {
+      if(!d) return;
+      const guitars = d.guitars || [];
+      if(jobGuitar && !guitars.includes(jobGuitar)) guitars.unshift(jobGuitar);
+      fillLabelPick('guitar', guitars, jobGuitar);
+      fillLabelPick('band', d.bands || [], '');
+      renderLabel();
+    })
+    .catch(() => {});
 }
 // Back-compat alias - init() used to call applyJobConfigFromURL().
 const applyJobConfigFromURL = applyConfigFromURL;
@@ -2007,7 +2091,7 @@ async function onAddToJobClick(){
     return;
   }
   btn.disabled = false; btn.textContent = '✓ Added to Job';
-  status.style.display = ''; status.style.color = '#159385'; status.textContent = 'Saved to ' + (data.job_name || 'the job') + ' - you can close this tab.';
+  status.style.display = ''; status.style.color = '#159385'; status.textContent = 'Saved to ' + (data.job_name || 'the job') + (data.band_saved ? ', and ' + data.band_saved + ' is on the client for next time' : '') + ' - you can close this tab.';
 }
 document.addEventListener('DOMContentLoaded', () => {
   if(JOB_ID){
