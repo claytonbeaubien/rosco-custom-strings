@@ -57,12 +57,13 @@ SECTIONS = [
         subtitle='{n} STANDARD TUNINGS · {h} HIDDEN GEMS',
         blurb=('Standard tunings run from E down to G. Drop tunings lower the 6th string '
                'an additional whole step from the corresponding standard. Drop E is a '
-               'baritone-style drop, Open C is our slide and open-chord tuning, and BEADEA '
+               'baritone-style drop, Open C is our slide and open-chord tuning, FACGCE is '
+               'the midwest emo favourite, and BEADEA '
                'is a fourths-and-fifths baritone tuning.'),
         tunings=['E Standard','Drop D','D# Standard','Drop C#','D Standard','Drop C',
                  'C# Standard','Drop B','C Standard','Drop A#','B Standard','Drop A',
                  'A# Standard','Drop G#','A Standard','Drop G','G# Standard','Drop F#',
-                 'G Standard','Drop F','Drop E','Open C','BEADEA'],
+                 'G Standard','Drop F','Drop E','Open C','FACGCE','BEADEA'],
         hidden_gems=['The Idiofame','The Wax Wing','The Holcomb','The Labrynthian',
                      'Open Slayer','Sonic Youth'],
     ),
