@@ -1392,6 +1392,82 @@ async function rememberBand(job, label, env) {
   } catch (_) { return ''; }
 }
 
+// ---- Tuning library (Airtable Tunings) ----
+// A tuning that isn't in the library yet is added once, named by its notes
+// ("E G# B F# B D#"), and matched by notes from then on. The job's guitar gets it
+// only when it has no tuning on file, so an existing one is never overwritten.
+// Best effort: a miss here never undoes the pack that was just saved.
+const TUNING_F = { name: 'fldtTeYjVJ7DRNAZ9', notes: 'fldX2AwgfouIYHr1T', strings: 'fldvKpTEpnHUStrPO' };
+const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+const FLATS = { Cb: 'B', Db: 'C#', Eb: 'D#', Fb: 'E', Gb: 'F#', Ab: 'G#', Bb: 'A#' };
+
+// "f A c5" -> "F A C"; null when any of it isn't a note.
+function cleanNotes(text) {
+  const out = oneLine(text).split(' ').map((t) => {
+    const n = t.replace(/-?\d+$/, '');
+    const c = n.charAt(0).toUpperCase() + n.slice(1).toLowerCase();
+    return FLATS[c] || c;
+  });
+  return out.every((n) => NOTE_NAMES.includes(n)) ? out.join(' ') : null;
+}
+
+async function findTuning(notes, name, env) {
+  const hits = [];
+  let offset = '';
+  do {
+    const j = await atGet(`${AT_TUNINGS}?returnFieldsByFieldId=true&pageSize=100&fields%5B%5D=${TUNING_F.name}&fields%5B%5D=${TUNING_F.notes}` +
+      (offset ? `&offset=${encodeURIComponent(offset)}` : ''), env);
+    for (const r of j.records || []) {
+      if (cleanNotes(r.fields[TUNING_F.notes]) === notes) hits.push({ id: r.id, at: r.createdTime || '', name: oneLine(r.fields[TUNING_F.name]) });
+    }
+    offset = j.offset || '';
+  } while (offset);
+  // Some share their notes (BEADEA, The Idiofame): the name on the pack wins, then the oldest.
+  hits.sort((a, b) => (a.at < b.at ? -1 : 1));
+  return hits.find((h) => h.name.toLowerCase() === oneLine(name).toLowerCase()) || hits[0] || null;
+}
+
+async function saveTuning(jf, pack, guessed, env) {
+  try {
+    const guitarId = (jf[JOB_F.guitar] || [])[0];
+    const onFile = guitarId ? (await atGet(`${AT_GUITARS}/${guitarId}?returnFieldsByFieldId=true`, env)).fields || {} : null;
+    const linked = onFile ? (onFile[GUITAR_F.tuning] || [])[0] : null;
+    if (guessed) return guitarId && !linked ? { blank: true } : {};
+    const low = [...pack.strings].sort((a, b) => (b.string_num || 0) - (a.string_num || 0));
+    const notes = cleanNotes(low.map((s) => s.note).join(' '));
+    if (!notes || low.length < 4 || low.length > 8) return { failed: true };
+
+    const write = async (method, path, fields) => {
+      const r = await fetch(`https://api.airtable.com/v0/${AT_BASE}/${path}`, {
+        method, headers: { Authorization: `Bearer ${env.AIRTABLE_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ fields }),
+      });
+      if (!r.ok) throw new Error('airtable ' + r.status + ' ' + (await r.text()).slice(0, 150));
+      return r.json();
+    };
+    let tuning = await findTuning(notes, pack.tuning, env), created = false;
+    if (!tuning) {
+      const rec = await write('POST', AT_TUNINGS, { [TUNING_F.name]: notes, [TUNING_F.notes]: notes, [TUNING_F.strings]: String(low.length) });
+      tuning = { id: rec.id, name: notes };
+      created = true;
+    }
+    const out = { name: tuning.name, created };
+    if (!guitarId) return out;
+    // The label names a different guitar than the job's: these strings aren't for this one.
+    const label = oneLine(pack.label_guitar), own = oneLine(onFile[GUITAR_F.name]);
+    if (label && own && label.toLowerCase() !== own.toLowerCase()) return linked ? out : { ...out, blank: true };
+    if (!linked) {
+      try { await write('PATCH', `${AT_GUITARS}/${guitarId}`, { [GUITAR_F.tuning]: [tuning.id] }); }
+      catch (err) { console.error('tuning link failed', String(err).slice(0, 200)); return { ...out, failed: true }; }
+      return { ...out, linked: true };
+    }
+    const had = oneLine((onFile[GUITAR_F.notes] || [])[0]);
+    return linked !== tuning.id && cleanNotes(had) !== notes ? { ...out, kept: had || 'a different tuning' } : out;
+  } catch (err) {
+    console.error('tuning save failed', String(err).slice(0, 200));
+    return { failed: true };
+  }
+}
+
 async function handleAddToJob(request, env, origin) {
   let body;
   try { body = await request.json(); } catch { return jsonResponse({ error: 'Invalid request body.' }, 400, origin); }
@@ -1498,7 +1574,8 @@ async function handleAddToJob(request, env, origin) {
   // (linkIds is empty for a label-only save, so that never touches stock.)
   const jobName = (jobRec && jobRec.fields && jobRec.fields['Job #']) || '';
   const bandSaved = await rememberBand(job, pack.label_band, env);
-  return jsonResponse({ ok: true, job_name: jobName, label_only: labelOnly, linked: linkIds.length, deduct_ticked: deductTicked, band_saved: bandSaved }, 200, origin);
+  const tuning = await saveTuning(jf, pack, body.tuning_guessed === true, env);
+  return jsonResponse({ ok: true, job_name: jobName, label_only: labelOnly, linked: linkIds.length, deduct_ticked: deductTicked, band_saved: bandSaved, tuning }, 200, origin);
 }
 
 // ---- EverTune routing plan to an Airtable Guitar Job (/evertune-to-job) ----
