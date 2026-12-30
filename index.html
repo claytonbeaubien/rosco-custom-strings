@@ -347,6 +347,12 @@ html.embedded header{display:none}
 /* Internal job mode (?job=): opened from an Airtable job button, not the
    public site - hide the public nav bar (the job banner stands in for it). */
 html.job-mode header{display:none}
+.job-note{max-width:1132px;width:calc(100% - 32px);margin:10px auto 0;padding:11px 18px;box-sizing:border-box;border-radius:10px;font-size:14px;line-height:1.45;background:#f2f8f7;border:1px solid #c5e3df;color:#24423e}
+.job-note.warn{background:#fff6e5;border-color:#eebf6b;color:#6b4300;font-weight:600}
+.job-note button{background:none;border:none;padding:0;margin-left:6px;font:inherit;font-weight:700;color:#0f6f64;text-decoration:underline;cursor:pointer}
+.modal-btns{display:flex;justify-content:flex-end;gap:10px}
+.modal-btns .modal-ok{margin-left:0}
+.modal-cancel{background:#fff;color:#1a1a1a;border:1px solid #b9bcc2;border-radius:6px;padding:9px 18px;font-size:13px;font-weight:700;cursor:pointer;font-family:inherit}
 html.embedded .main{margin-top:16px}
 @media(max-width:1099px){html.embedded .main{margin-top:0}}
 
@@ -624,6 +630,8 @@ html.print-mode .print-banner{display:block;background:#f4f5f7;border:1px solid 
 
 <!-- Internal job-mode banner - shows which Airtable job this pack is for (?job=…&jn=…&cl=…&gt=…). Placed above .main so the CSS grid doesn't push it to the bottom. -->
 <div id="job-banner" style="display:none"></div>
+<!-- Job mode only: says where the strings on screen came from (see jobNote()). -->
+<div id="job-note" class="job-note" role="status" style="display:none"></div>
 <!-- Cart bar - only shows when the cart has something in it (see CART in the script). -->
 <div class="cart-bar" id="cart-bar"><span id="cart-bar-text"></span><button type="button" onclick="openCartModal()">View cart</button></div>
 
@@ -1691,7 +1699,24 @@ function showModal(title, body, isHtml) {
   const bodyEl = document.getElementById('modal-body');
   if (isHtml) bodyEl.innerHTML = body;
   else bodyEl.textContent = body;
+  modalYes = null;
+  document.getElementById('modal-ok').textContent = 'OK';
+  document.getElementById('modal-cancel').style.display = 'none';
   document.getElementById('modal-backdrop').classList.add('is-open');
+}
+// Same popup with a yes button and Cancel. onYes runs only on the yes button.
+let modalYes = null;
+function showConfirm(title, body, yesText, onYes) {
+  showModal(title, body, false);
+  modalYes = onYes;
+  document.getElementById('modal-ok').textContent = yesText;
+  document.getElementById('modal-cancel').style.display = '';
+}
+function onModalOk() {
+  const yes = modalYes;
+  modalYes = null;
+  closeModal();
+  if (yes) yes();
 }
 function closeModal(e) {
   // If called from a click event, only close when the click was on the
@@ -1829,6 +1854,21 @@ function applyConfigFromURL(){
   // to leave its label reading "Custom Set").
   if(JOB_ID) setUpJobLabels(p);
   if(!scRaw && !tnRaw) return;
+  // Label info - Name (client), Guitar (make-model), Band (client's band).
+  // Job mode did this above, with pick lists.
+  if(!JOB_ID){
+    const setLabel = (id, v) => { const el = document.getElementById(id); if(el && v){ el.value = v; } };
+    setLabel('name-input',  (p.get('cl') || '').trim());
+    setLabel('band-input',  (p.get('gt') || '').trim());
+    setLabel('band2-input', (p.get('bn') || '').trim());
+  }
+  // Gauges: re-order mode forces the client's exact ones over the recommended pack.
+  applySetup(scRaw, tnRaw, p.get('nt'), REORDER_REF ? p.get('g') : '');
+}
+// Sets string count + scale + tuning (and exact gauges, if given) on the tool.
+// Returns which of them it could match.
+function applySetup(scRaw, tnRaw, ntRaw, gRaw){
+  let scaleOk = false;
   let tuningName = tnRaw, count = null;
   const m = tnRaw.match(/^(.*?)\s*-\s*(\d+)\s*$/);
   if(m){ tuningName = m[1].trim(); count = parseInt(m[2], 10); }
@@ -1843,7 +1883,7 @@ function applyConfigFromURL(){
     if(!isNaN(target) && sel){
       let best = null, bestDiff = Infinity;
       [...sel.options].forEach(o => { const v = parseFloat(o.value); const d = Math.abs(v - target); if(d < bestDiff){ bestDiff = d; best = o.value; } });
-      if(best != null && bestDiff <= 0.3){ sel.value = best; }
+      if(best != null && bestDiff <= 0.3){ sel.value = best; scaleOk = true; }
     }
   }
   // 3) Tuning - exact name match within the current string-count's list.
@@ -1855,23 +1895,15 @@ function applyConfigFromURL(){
       if(opt){ sel.value = opt.value; tuningMatched = true; }
     }
   }
-  // 4) Label info - Name (client), Guitar (make-model), Band (client's band).
-  // Job mode did this above, with pick lists.
-  if(!JOB_ID){
-    const setLabel = (id, v) => { const el = document.getElementById(id); if(el && v){ el.value = v; } };
-    setLabel('name-input',  (p.get('cl') || '').trim());
-    setLabel('band-input',  (p.get('gt') || '').trim());
-    setLabel('band2-input', (p.get('bn') || '').trim());
-  }
   onConfigChange();
-  // 5) Notes - a custom tuning ("Custom: G G D G C F A D") never matches the
+  // 4) Notes - a custom tuning ("Custom: G G D G C F A D") never matches the
   // dropdown, so the URL also sends &nt=<notes low to high, no octaves>.
-  if(!tuningMatched) applyJobNotes(p.get('nt'));
-  // 6) Re-order mode only: force the client's exact gauges over the recommended
-  // pack. Must run last - count/scale/tuning/notes are all settled by now.
-  if(REORDER_REF) forceGaugesFromURL(p.get('g'));
+  const notesOk = !tuningMatched && applyJobNotes(ntRaw);
+  // 5) Exact gauges must run last - count/scale/tuning/notes are settled by now.
+  const gaugesOk = forceGaugesFromURL(gRaw);
   updateScaleNavBtns();
   updateTuningNavBtns();
+  return { scaleOk, tuningOk: tuningMatched || !!notesOk, gaugesOk: !!gaugesOk };
 }
 // ── Job mode: guitar and band pick lists on the label ──
 // The job button's link carries the job's own guitar (&gt=) and the client's band
@@ -1892,8 +1924,10 @@ const LABEL_PICKS = {
   guitar: { sel: 'guitar-pick', input: 'band-input',  many: 'Pick a guitar',  none: 'No guitar on label', touched: false },
   band:   { sel: 'band-pick',   input: 'band2-input', many: 'Pick a band',    none: 'No band on label',   touched: false },
 };
+// Two guitars with the same make and model get "name\u0000id" as their value.
+const pickName = v => String(v || '').split('\u0000')[0];
 const PICK_OTHER = '\u0000other';  // can't clash with a real name
-function fillLabelPick(kind, names, picked){
+function fillLabelPick(kind, names, picked, texts){  // texts: what the list shows for a value, when not the name itself
   const c = LABEL_PICKS[kind];
   if(c.touched) return;  // Clayton already chose or typed: leave it alone
   const sel = document.getElementById(c.sel), input = document.getElementById(c.input);
@@ -1902,10 +1936,10 @@ function fillLabelPick(kind, names, picked){
   sel.innerHTML = '';
   const add = (value, text) => sel.add(new Option(text, value));
   add('', choice ? c.none : c.many);
-  names.forEach(n => add(n, n));
+  names.forEach(n => add(n, (texts && texts[n]) || n));
   add(PICK_OTHER, 'Type another...');
   sel.value = choice;
-  input.value = choice;
+  input.value = pickName(choice);
   sel.style.display = '';
   input.style.display = 'none';
   sel.style.borderColor = choice ? '' : '#e08a00';  // still to pick
@@ -1917,11 +1951,12 @@ function onLabelPick(kind){
   sel.style.borderColor = '';
   sel.options[0].text = c.none;
   const other = sel.value === PICK_OTHER;
-  input.value = other ? '' : sel.value;
+  input.value = other ? '' : pickName(sel.value);
   input.style.display = other ? '' : 'none';
   input.style.marginTop = other ? '6px' : '';
   if(other) input.focus();
   renderLabel();
+  if(kind === 'guitar') onJobGuitarPicked(sel.value);
 }
 function setUpJobLabels(p){
   const get = k => (p.get(k) || '').replace(/\s+/g, ' ').trim();
@@ -1935,18 +1970,254 @@ function setUpJobLabels(p){
   fillLabelPick('guitar', jobGuitar ? [jobGuitar] : [], jobGuitar);
   fillLabelPick('band', bands, '');
   renderLabel();
-  // If this fails the lists simply stay at what the link carried.
-  fetch(`${WORKER_BASE_URL}/job-labels`, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ job: JOB_ID }) })
-    .then(r => r.ok ? r.json() : null)
-    .then(d => {
-      if(!d) return;
-      const guitars = d.guitars || [];
-      if(jobGuitar && !guitars.includes(jobGuitar)) guitars.unshift(jobGuitar);
-      fillLabelPick('guitar', guitars, jobGuitar);
-      fillLabelPick('band', d.bands || [], '');
-      renderLabel();
-    })
-    .catch(() => {});
+  loadJob(jobGuitar);
+}
+// ── Job mode: open with the right pack ──
+// The Worker says what is already on the job and what each of the client's
+// guitars is set up for. A job with a pack opens on that pack. A job without one
+// loads the guitar's last strings, or a fresh pack for its scale and tuning.
+// Whenever the strings on screen are only the tool's starting pack, it says so.
+const JOB = {
+  state: JOB_ID ? 'loading' : 'off',  // loading -> ready | failed
+  name: '',        // "S305"
+  saved: null,     // { gauges, parts, spec, built } already on the job
+  setups: {},      // pick value -> { name, scale, tuning, notes, last }
+  startSig: null,  // the pack as it was when it was only a starting point; null = a real choice
+};
+const packSig = () => currentPack ? JSON.stringify([refScale(), currentPack.strings.map(s => [s.string_num, s.note, String(s.gauge)])]) : '';
+const thouList = t => String(t || '').trim().split(/\s+/).map(g => { const v = parseFloat(g); return Math.round((v < 1 ? v * 1000 : v) * 10); }).join();
+const sameGauges = (a, b) => thouList(a) === thouList(b);
+function currentGauges(){
+  return [...currentPack.strings].sort((a, b) => b.string_num - a.string_num).map(s => s.gauge).join(' ');
+}
+function currentParts(){
+  const total = currentPack.strings.length;
+  return [...currentPack.strings].sort((a, b) => b.string_num - a.string_num).map(s => jobPartFor(s, total) || '').join(' ').trim();
+}
+// The job's strings, unchanged on screen? Same test as the Worker's /add-to-job.
+function matchesSaved(){
+  return !!(JOB.saved && currentPack && sameGauges(JOB.saved.gauges, currentGauges())
+    && (!JOB.saved.parts || JOB.saved.parts === currentParts()));
+}
+function jobNote(text, warn, actionText, action){
+  const el = document.getElementById('job-note');
+  el.textContent = text;
+  el.classList.toggle('warn', !!warn);
+  el.style.display = text ? '' : 'none';
+  if(actionText){
+    const b = document.createElement('button');
+    b.type = 'button'; b.textContent = actionText; b.onclick = action;
+    el.appendChild(b);
+  }
+}
+function updateJobButton(){
+  if(!JOB_ID) return;
+  const btn = document.getElementById('add-to-job-btn');
+  if(!btn || btn.dataset.busy) return;
+  btn.disabled = JOB.state === 'loading';
+  btn.style.opacity = btn.disabled ? '.6' : '';
+  btn.textContent = JOB.state === 'loading' ? 'Loading job...'
+    : !JOB.saved ? 'Add to Job'
+    : !matchesSaved() ? 'Replace Pack'
+    : JOB.saved.built ? 'Save Label' : 'Add to Job';
+}
+async function loadJob(jobGuitar){
+  await null;  // let the link's own scale and tuning finish loading first
+  const before = packSig();
+  let d = null;
+  try {
+    const stop = new AbortController();
+    const timer = setTimeout(() => stop.abort(), 15000);
+    const r = await fetch(`${WORKER_BASE_URL}/job-labels`, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ job: JOB_ID }), signal: stop.signal });
+    if(r.ok) d = await r.json();
+    clearTimeout(timer);
+  } catch(_){}
+  if(!d){
+    // The lists stay at what the link carried.
+    JOB.state = 'failed';
+    JOB.startSig = packSig();
+    jobNote("Couldn't load what's on this job, so these may not be its strings.", true, 'Try again', () => location.reload());
+    renderLabel();
+    return;
+  }
+  JOB.state = 'ready';
+  JOB.name = d.job_name || 'this job';
+  JOB.saved = d.saved || null;
+
+  // Guitar list. Two with the same name show their setup so they can be told apart.
+  const setups = d.setups || [], values = [], texts = {};
+  let ownPick = '';
+  setups.forEach(g => {
+    const twin = setups.some(o => o !== g && o.name === g.name);
+    const value = twin ? g.name + '\u0000' + g.id : g.name;
+    if(twin) texts[value] = g.name + ' (' + (describeSetup(g) || 'no setup on file') + ')';
+    JOB.setups[value] = g;
+    values.push(value);
+    if(g.id === d.job_guitar) ownPick = value;
+  });
+  (d.guitars || []).forEach(n => { if(!setups.some(g => g.name === n)) values.push(n); });
+  if(jobGuitar && !ownPick){
+    ownPick = values.find(v => pickName(v) === jobGuitar) || jobGuitar;
+    if(!values.includes(ownPick)) values.unshift(ownPick);
+  }
+
+  // What the saved label says wins. A blank guitar falls back to the job's own,
+  // then to the one guitar of theirs that last had these same strings.
+  const spec = JOB.saved && JOB.saved.spec;
+  let pick = ownPick, matched = null;
+  if(spec && spec.gt){
+    pick = values.find(v => pickName(v) === spec.gt) || spec.gt;
+    if(!values.includes(pick)) values.unshift(pick);
+  } else if(JOB.saved && !pick){
+    const hits = values.filter(v => JOB.setups[v] && JOB.setups[v].last && sameGauges(JOB.setups[v].last.gauges, JOB.saved.gauges));
+    if(hits.length === 1){ pick = hits[0]; matched = JOB.setups[pick]; }
+  }
+  const bands = (d.bands || []).slice();
+  const savedBand = (spec && spec.bn) || '';
+  if(savedBand && !bands.includes(savedBand)) bands.unshift(savedBand);
+  const nameEl = document.getElementById('name-input');
+  if(spec && spec.n && nameEl.value.trim() === (new URLSearchParams(location.search).get('cl') || '').trim()) nameEl.value = spec.n;
+  fillLabelPick('guitar', values, pick, texts);
+  fillLabelPick('band', bands, savedBand);
+
+  const changed = packSig() !== before;  // strings already edited while this loaded: leave them
+  if(JOB.saved){
+    if(changed) jobNote(JOB.name + ' already has a pack on it: ' + JOB.saved.gauges + '.', true, 'Load that pack', () => loadSavedPack(matched));
+    else loadSavedPack(matched);
+  } else if(!changed){
+    const v = document.getElementById('guitar-pick').value;
+    if(v && v !== PICK_OTHER) loadGuitar(v);
+    else {
+      JOB.startSig = packSig();
+      jobNote((values.length ? 'Pick a guitar and its strings load.' : 'No guitar on file for this client.')
+        + ' What you see now is only the starting pack, so set the string count, scale and tuning if you build from here.', true);
+    }
+  }
+  renderLabel();
+}
+function describeSetup(g){
+  const scale = /^\d/.test(g.scale || '') ? parseFloat(g.scale) + '"' : (g.scale || '');
+  return [scale, g.tuning ? g.tuning.replace(/\s*-\s*\d+$/, '') : g.notes].filter(Boolean).join(', ');
+}
+// Puts a pack from a label link on screen exactly as it was built, ready to edit.
+function loadExactPack(spec){
+  const n = Number(spec.c) || spec.st.length;
+  if(![4,5,6,7,8].includes(n) || spec.st.length !== n) return false;
+  if(multiscale){ document.getElementById('ms-check').checked = false; toggleMultiscale(); }
+  setStringCount(n);
+  const sel = document.getElementById('tuning-sel');
+  if([...sel.options].some(o => o.value === spec.t)) sel.value = spec.t;
+  setScaleClosestTo(parseFloat(spec.s));  // also loads the tool's own pack for this setup
+  currentPack = {
+    string_count: n, scale_length: parseFloat(spec.s), tuning: spec.t,
+    strings: spec.st.map(s => ({ string_num: s.n, note: normalizeNote(s.no), gauge: String(s.g), type: s.ty || 'wound',
+      tension_lbs: Number(s.t) || 0, ...(n < 6 && s.pn ? { part: s.pn } : {}) })),
+  };
+  document.getElementById('no-pack').style.display = 'none';
+  document.getElementById('str-table').style.display = '';
+  const over = document.getElementById('tuning-name-input');
+  over.value = '';
+  if(spec.t && detectTuningName() !== spec.t) over.value = spec.t;
+  buildStringTable(currentPack);
+  updateTuningNavBtns();
+  renderLabel();
+  return true;
+}
+// Gauges text as saved on a job; the part numbers say which strings are wound.
+function gaugesWithWound(pack){
+  const parts = (pack.parts || '').split(/\s+/);
+  return pack.gauges.split(/\s+/).map((g, i) => /^NW/.test(parts[i] || '') && !/w$/i.test(g) ? g + 'w' : g).join(' ');
+}
+// Loads a scale + tuning, with exact gauges when given. tn may lack its " - N".
+function loadSetup(g, pack){
+  document.getElementById('tuning-name-input').value = '';
+  if(multiscale){ document.getElementById('ms-check').checked = false; toggleMultiscale(); }
+  const n = pack ? pack.gauges.split(/\s+/).length : (g.notes ? g.notes.split(/\s+/).length : 0);
+  let tn = g.tuning || '';
+  if(!/-\s*\d+$/.test(tn) && n) tn += ' - ' + n;
+  const got = applySetup(g.scale || '', tn, g.notes, pack ? gaugesWithWound(pack) : '');
+  if(pack && got.gaugesOk && isBassInstrument()){  // same gauge, several windings: keep the saved part
+    const parts = (pack.parts || '').split(/\s+/), total = currentPack.strings.length;
+    if(parts.length === total) currentPack.strings.forEach(s => { s.part = parts[total - s.string_num]; });
+    buildStringTable(currentPack);
+    renderLabel();
+  }
+  return got;
+}
+function loadSavedPack(matched){
+  const s = JOB.saved;
+  JOB.startSig = null;
+  let ok = !!(s.spec && loadExactPack(s.spec)), check = '';
+  if(!ok){
+    // Older job with no label link: its gauges, on the guitar's scale and tuning.
+    const own = JOB.setups[document.getElementById('guitar-pick').value] || matched || {};
+    const got = loadSetup(own, s);
+    ok = matchesSaved();
+    if(!got.scaleOk || !got.tuningOk) check = ' Its scale or tuning isn\'t on file, so check those before you save.';
+  }
+  if(!ok){
+    JOB.startSig = packSig();
+    jobNote(JOB.name + ' has these strings on it: ' + s.gauges + ". The tool can't show that set, so what you see is only a starting pack.", true);
+    return;
+  }
+  jobNote('This is the pack already on ' + JOB.name + '.'
+    + (s.built ? ' Changing the name, guitar or band only changes the label.' : '')
+    + (matched ? ' The label had no guitar, so ' + matched.name + ' is picked because it had these same strings on ' + matched.last.job + '.' : '')
+    + check, !!check);
+}
+function onJobGuitarPicked(value){
+  if(JOB.state !== 'ready' || !value || value === PICK_OTHER) return;
+  document.getElementById('add-to-job-status').style.display = 'none';  // an earlier "saved" no longer describes the screen
+  if(JOB.saved){
+    // The job has its strings already: a new guitar is a label change until asked.
+    if(!matchesSaved()) return loadGuitar(value);
+    const g = JOB.setups[value], has = g && (g.last || g.scale || g.tuning || g.notes);
+    if(has && !(g.last && sameGauges(g.last.gauges, JOB.saved.gauges))){
+      jobNote('Label changed. The strings are still the ones already on ' + JOB.name + '.', false, "Load this guitar's strings instead", () => loadGuitar(value));
+    } else jobNote('Label changed. The strings are still the ones already on ' + JOB.name + '.', false);
+    return;
+  }
+  loadGuitar(value);
+}
+function loadGuitar(value){
+  const g = JOB.setups[value] || {}, name = pickName(value), last = g.last;
+  const back = JOB.saved ? ['Back to the pack on ' + JOB.name, () => loadSavedPack()] : [];
+  if(!g.scale && !g.tuning && !g.notes && !last){
+    JOB.startSig = packSig();
+    jobNote('Nothing on file for ' + name + ': no scale, tuning or past strings. Set the string count, scale and tuning yourself.', true, ...back);
+    return;
+  }
+  JOB.startSig = null;
+  const plain = t => String(t || '').replace(/\s*-\s*\d+$/, '');
+  const notesOf = spec => [...spec.st].sort((a, b) => b.n - a.n).map(s => normalizeNote(s.no).replace(/\d+$/, '')).join(' ');
+  const flat = t => String(t).trim().split(/\s+/).map(normalizeNote).join(' ');
+  let from = '', problem = '';
+  // Last time's strings only count if they were for the tuning and scale it has now.
+  const spec = last && last.spec;
+  const specFits = spec && (!g.scale || isNaN(parseFloat(g.scale)) || Math.abs(parseFloat(g.scale) - spec.s) <= 0.3)
+    && (g.notes ? notesOf(spec) === flat(g.notes) : (!g.tuning || plain(g.tuning) === spec.t));
+  if(specFits && loadExactPack(spec)) from = last.job;
+  else {
+    const useLast = last && !spec && (!g.notes || g.notes.split(/\s+/).length === last.gauges.split(/\s+/).length);
+    const pull = () => currentPack ? currentPack.strings.reduce((t, s) => t + s.tension_lbs, 0) : 0;
+    let got = loadSetup(g, null);
+    if(useLast){
+      // Compared with a fresh pack for this tuning, last time's strings pulling far
+      // harder or looser means the guitar was tuned differently back then.
+      const fresh = pull();
+      got = loadSetup(g, last);
+      const ratio = fresh ? pull() / fresh : 1;
+      if(got.gaugesOk && (!got.scaleOk || !got.tuningOk || (ratio > 0.8 && ratio < 1.25))) from = last.job;
+      else got = loadSetup(g, null);
+    }
+    const missing = [!got.scaleOk && 'scale length', !got.tuningOk && 'tuning'].filter(Boolean).join(' or ');
+    if(missing) problem = ' There is no ' + missing + ' the tool can use on file for it' + (g.scale && !got.scaleOk ? ' (it says ' + g.scale + ')' : '') + ', so check that before you add it.';
+  }
+  if(problem && !from) JOB.startSig = packSig();
+  const setup = fmtScale(refScale()) + '", ' + (detectTuningName() || 'custom tuning');
+  jobNote((from ? 'Loaded the strings ' + name + ' had on ' + from + ' (' + setup + ').'
+    : 'Fresh pack for ' + name + ' (' + setup + ').' + (last ? ' Its last strings, on ' + last.job + ', were for a different setup.' : ' No past strings on file.'))
+    + problem, !!problem, ...back);
 }
 // Back-compat alias - init() used to call applyJobConfigFromURL().
 const applyJobConfigFromURL = applyConfigFromURL;
@@ -2001,6 +2272,7 @@ function forceGaugesFromURL(gRaw){
   // (onGaugeChange updates the data + tension cell but not the <select>).
   buildStringTable(currentPack);
   renderLabel();
+  return true;
 }
 // Sets each string's note from &nt= ("G G D G C F A D", low to high), picking the
 // octave closest to the note the loaded pack already has on that string, then
@@ -2033,6 +2305,7 @@ function applyJobNotes(ntRaw){
   picks.forEach(([num, note]) => onNoteChange(num, note));
   rebalanceCurrentPack();
   renderLabel();
+  return true;
 }
 function guitarPart(gauge, type){
   // Bass single on the low string of a guitar pack -> its XLB part #.
@@ -2047,6 +2320,9 @@ function guitarPart(gauge, type){
   const part = prefix + key;
   return (typeof UW !== 'undefined' && UW[part]) ? part : null;
 }
+function jobPartFor(s, total){
+  return isBassInstrument() ? (s.part || bassRecommendedPart(s.gauge, scaleForString(s.string_num, total))) : guitarPart(s.gauge, s.type);
+}
 function snapshotPackForJob(){
   if(!currentPack) return null;
   const scale = refScale();
@@ -2060,7 +2336,7 @@ function snapshotPackForJob(){
     note: s.note,
     gauge: String(s.gauge),
     type: s.type || '',
-    part_number: isBassInstrument() ? (s.part || bassRecommendedPart(s.gauge, scaleForString(s.string_num, total))) : guitarPart(s.gauge, s.type),
+    part_number: jobPartFor(s, total),
     tension_lbs: typeof s.tension_lbs === 'number' ? Math.round(s.tension_lbs * 10) / 10 : null,
   }));
   // Label-info text rides along so the job's Pack Label Link reprints the banner as built.
@@ -2068,30 +2344,59 @@ function snapshotPackForJob(){
   return { tuning: tuningDisplay, scale, string_count: stringCount, instrument: isBassInstrument() ? 'bass' : 'guitar', strings, price: calcPackTotal().total, imageDataUrl,
     label_name: lbl('name-input'), label_guitar: lbl('band-input'), label_band: lbl('band2-input') };
 }
-async function onAddToJobClick(){
-  if(!JOB_ID) return;
+function onAddToJobClick(){
+  if(!JOB_ID || JOB.state === 'loading') return;
   if(!currentPack){ showModal('No pack loaded', 'Build a pack first, then add it to the job.', false); return; }
+  // Nobody chose these strings: make sure before they go on the job.
+  if(JOB.startSig && JOB.startSig === packSig()){
+    showConfirm('This is only the starting pack', 'Nobody has picked these strings yet: ' + stringCount + ' strings, ' + fmtScale(refScale()) + '", '
+      + (detectTuningName() || 'custom tuning') + ' (' + currentGauges() + '). Add them to the job anyway?', 'Add Them', () => sendPackToJob(false));
+    return;
+  }
+  sendPackToJob(false);
+}
+// The Worker saves only the label when the job already has these strings. When it
+// has different ones it answers needs_replace, and nothing is saved until the
+// person says yes.
+async function sendPackToJob(replace){
   const btn = document.getElementById('add-to-job-btn');
   const status = document.getElementById('add-to-job-status');
   const pack = snapshotPackForJob();
   if(!pack){ showModal('No pack', 'Build a pack first.', false); return; }
-  btn.disabled = true; btn.textContent = 'Adding…';
+  const say = (color, text) => { status.style.display = text ? '' : 'none'; status.style.color = color; status.textContent = text; };
+  const done = () => { delete btn.dataset.busy; updateJobButton(); };
+  btn.dataset.busy = '1'; btn.disabled = true; btn.textContent = 'Saving...';
+  say('', '');
   let res, data;
   try {
-    res = await fetch(`${WORKER_BASE_URL}/add-to-job`, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ job: JOB_ID, pack }) });
+    res = await fetch(`${WORKER_BASE_URL}/add-to-job`, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ job: JOB_ID, pack, replace }) });
     data = await res.json().catch(() => ({}));
   } catch(e) {
-    btn.disabled = false; btn.textContent = 'Add to Job';
-    status.style.display = ''; status.style.color = '#c0392b'; status.textContent = "Couldn't reach the server - try again.";
+    done(); say('#c0392b', "Couldn't reach the server - try again.");
+    return;
+  }
+  if(data && data.needs_replace && !replace){
+    done();
+    showConfirm('Replace the pack on this job?', data.message + ' New strings: ' + currentGauges() + '.', 'Replace Pack', () => sendPackToJob(true));
     return;
   }
   if(!res.ok || !data.ok){
-    btn.disabled = false; btn.textContent = 'Add to Job';
-    status.style.display = ''; status.style.color = '#c0392b'; status.textContent = (data && data.error) || ('Error ' + res.status);
+    done(); say('#c0392b', (data && data.error) || ('Error ' + res.status));
     return;
   }
-  btn.disabled = false; btn.textContent = '✓ Added to Job';
-  status.style.display = ''; status.style.color = '#159385'; status.textContent = 'Saved to ' + (data.job_name || 'the job') + (data.band_saved ? ', and ' + data.band_saved + ' is on the client for next time' : '') + ' - you can close this tab.';
+  // From here on this is the job's pack: more changes to the label save as a label.
+  const wasBuilt = data.label_only || data.linked > 0;
+  JOB.saved = { gauges: currentGauges(), parts: currentParts(), built: wasBuilt, spec: specFromPack(pack) };
+  JOB.name = data.job_name || JOB.name || 'the job';
+  JOB.state = 'ready'; JOB.startSig = null;
+  jobNote('', false);
+  done();
+  say('#159385', (data.label_only ? 'Label saved on ' : 'Saved to ') + JOB.name + (data.label_only ? ', strings untouched' : '')
+    + (data.band_saved ? ', and ' + data.band_saved + ' is on the client for next time' : '') + '. You can close this tab.');
+}
+function specFromPack(p){
+  return { v: 1, c: p.string_count, s: p.scale, t: p.tuning, n: p.label_name, gt: p.label_guitar, bn: p.label_band,
+    st: p.strings.map(x => ({ n: x.string_num, no: x.note, g: x.gauge, ty: x.type, t: x.tension_lbs, pn: x.part_number || '' })) };
 }
 document.addEventListener('DOMContentLoaded', () => {
   if(JOB_ID){
@@ -3470,6 +3775,7 @@ function updateIntonationFlag() {
 
 function renderLabel() {
   updatePackPrice();
+  updateJobButton();
   // Keep the per-pack setup specs section in sync with every pack/gauge/note
   // change. renderSetupSpecs() handles the no-pack case internally by hiding
   // the section, so it lives above the early-return below.
@@ -4200,7 +4506,10 @@ window.applyPackForPrintMode = function(spec) {
   <div class="modal-card" onclick="event.stopPropagation()" role="dialog" aria-labelledby="modal-title" aria-modal="true">
     <div class="modal-title" id="modal-title">Coming Soon</div>
     <div class="modal-body" id="modal-body"></div>
-    <button class="modal-ok" type="button" onclick="closeModal()">OK</button>
+    <div class="modal-btns">
+      <button class="modal-cancel" id="modal-cancel" type="button" onclick="closeModal()" style="display:none">Cancel</button>
+      <button class="modal-ok" id="modal-ok" type="button" onclick="onModalOk()">OK</button>
+    </div>
   </div>
 </div>
 
