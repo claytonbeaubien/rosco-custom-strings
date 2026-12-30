@@ -1878,7 +1878,7 @@ function applyConfigFromURL(){
 // text (&bn=, commas between bands). The Worker then fills in the client's other
 // guitars. One choice = already picked; several = pick one or leave it blank.
 // Same band rules as splitBands() in worker/index.js.
-const NOT_A_BAND = /^(?:(?:way |far )?too many(?: (?:to (?:list|name|count)|bands?))?|(?:a )?(?:bunch|few|lot|lots|couple)(?: of (?:them|bands?))?|many|multiple|several|various|numerous|some|lots|loads|tons|none|no|nope|nil|null|na|n\/a|not applicable|not (?:in|currently in) (?:a|any) band|no band|tbd|unknown|\W*)(?: bands?)?[.!]*$/i;
+const NOT_A_BAND = /^(?:(?:way |far )?too many(?: (?:to (?:list|name|count)|bands?))?|(?:a )?(?:bunch|few|lot|lots|couple)(?: of (?:them|bands?))?|many|multiple|several|various|numerous|some|lots|loads|tons|none|no|nope|nil|null|na|n\/a|not applicable|not (?:in|currently in) (?:a|any) band|no band|tbd|unknown|[^\p{L}\p{N}]*)(?: bands?)?[.!]*$/iu;
 function splitBands(text){
   const out = [];
   String(text || '').split(/[,;\n]+/).forEach(raw => {
