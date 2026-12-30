@@ -1901,7 +1901,7 @@ function fillLabelPick(kind, names, picked){
   const choice = picked || (names.length === 1 ? names[0] : '');
   sel.innerHTML = '';
   const add = (value, text) => sel.add(new Option(text, value));
-  add('', choice ? c.none : c.many + ' (or leave blank)');
+  add('', choice ? c.none : c.many);
   names.forEach(n => add(n, n));
   add(PICK_OTHER, 'Type another...');
   sel.value = choice;
