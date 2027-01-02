@@ -2786,17 +2786,9 @@ document.addEventListener('DOMContentLoaded', loadStock);
 // Lets a customer add a pack, build another (or open another re-order link)
 // and pay once. The cart lives in localStorage so it survives a page reload,
 // which is what happens when a client opens a second re-order link.
-// PREVIEW: off for everyone unless the page was opened once with ?cart=1
-// (remembered on that device; ?cart=0 turns it back off). With it off the
-// Buy flow is exactly the single-pack flow it always was.
-const CART_ENABLED = !JOB_ID && (() => {
-  try {
-    const v = new URLSearchParams(location.search).get('cart');
-    if (v === '1') localStorage.setItem('rg_cart_preview', '1');
-    if (v === '0') localStorage.removeItem('rg_cart_preview');
-    return localStorage.getItem('rg_cart_preview') === '1';
-  } catch (_) { return false; }
-})();
+// On for everyone. Off when the tool is opened from a job, where packs are
+// saved to that job instead of sold.
+const CART_ENABLED = !JOB_ID;
 const CART_KEY = 'rg_cart_v1';
 const CART_MAX_PACKS = 10;      // different packs per order (Worker enforces the same)
 const CART_MAX_AGE_DAYS = 14;   // older items are dropped so a stale price never checks out
