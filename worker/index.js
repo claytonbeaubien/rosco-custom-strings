@@ -372,6 +372,7 @@ async function handleReorderRedirect(path, env) {
   const bare = () => redirect(TOOL_URL);  // job missing / no gauges -> plain tool
   let jobNum;
   try { jobNum = decodeURIComponent(path.slice(3)).trim(); } catch { return bare(); }
+  if (PACK_CODE.test(jobNum)) return handlePackCode(jobNum, env);  // from a label's QR or an order email
   if (!/^[JS]\d{1,5}$/.test(jobNum)) return bare();   // J = service job, S = string sale
   if (!env.AIRTABLE_TOKEN) return bare();
 
@@ -440,12 +441,52 @@ async function handleReorderRedirect(path, env) {
   return redirect(`${TOOL_URL}?${parts.join('&')}`);
 }
 
+// ---- Pack codes (/r/<10 characters>) ----
+// The QR on a pack label and the button in the order email. The tool makes the
+// code, and the pack is filed under it in KV when it is bought or added to a job,
+// so the link works right away and keeps working if the job changes later.
+const PACK_CODE = /^[a-z0-9]{10}$/;
+const packCodeOf = (pack) => (PACK_CODE.test(String(pack.pack_code || '')) ? pack.pack_code : '');
+
+// Best effort, and never overwrites: a code always means the pack it was made for.
+async function filePackCode(pack, env) {
+  const code = packCodeOf(pack);
+  if (!code || !env.PACK_LABELS) return '';
+  try {
+    const key = `pack:${code}`;
+    if (!(await env.PACK_LABELS.get(key))) {
+      const spec = packSpecOf(pack);
+      delete spec.n;  // no client name behind a public link
+      delete spec.bn;
+      await env.PACK_LABELS.put(key, JSON.stringify(spec));
+    }
+    return code;
+  } catch (err) { console.error('pack code save failed', String(err).slice(0, 200)); return ''; }
+}
+
+async function handlePackCode(code, env) {
+  let params = '';
+  try { params = specParams(JSON.parse(await env.PACK_LABELS.get(`pack:${code}`))); } catch { /* unknown code */ }
+  if (!params) return redirect(TOOL_URL);
+  // Name the job it came from when there is one, so a re-order says "Re-order of S321".
+  let ref = 'last order';
+  try {
+    const formula = encodeURIComponent(`FIND('&id=${code}',{${AT_F.print}})`);
+    const j = await atGet(`${AT_JOBS}?maxRecords=1&returnFieldsByFieldId=true&filterByFormula=${formula}&fields%5B%5D=${JOB_F.num}`, env);
+    ref = oneLine(j.records[0].fields[JOB_F.num]) || ref;
+  } catch { /* not in Airtable yet, or it is down: the pack still opens */ }
+  return redirect(`${TOOL_URL}?ref=${encodeURIComponent(ref)}&${params}`);
+}
+
 // The pack on a string sale as tool URL params, or '' when its label link is
 // missing or no longer matches the strings on the sale. Never the client's name.
 function saleReorderParams(f) {
   const saved = savedPackOf(f);
-  const spec = saved && saved.spec;
-  if (!spec || !spec.s) return '';
+  return specParams(saved && saved.spec);
+}
+
+function specParams(spec) {
+  if (!spec || !spec.s || !Array.isArray(spec.st) || !spec.st.length) return '';
   const low = [...spec.st].sort((a, b) => b.n - a.n);
   const params = {
     sc: spec.s,
@@ -1023,6 +1064,11 @@ async function handleCreateDraftOrder(request, env, origin) {
       // Non-fatal - order still works without the deep link.
     }
 
+    // The client's own re-order link. Hidden on the order, and read by the
+    // "Re-order this pack" button in Shopify's order confirmation email.
+    const code = await filePackCode(pack, env);
+    if (code) properties.push({ name: '_Reorder Link', value: `https://go.roscoguitars.com/r/${code}` });
+
     const title = String(
       pack.title || `Custom String Pack - ${pack.tuning || ''} ${pack.scale ? pack.scale + '"' : ''}`
     ).trim().slice(0, 200);
@@ -1158,8 +1204,8 @@ async function handleCreateDraftOrder(request, env, origin) {
 // Used on Shopify order lines (_Pack Label (print)) and on Airtable jobs
 // (Pack Label Link, written by /add-to-job) so a pack can always be re-printed
 // exactly as it was built, with or without a guitar on the job.
-function buildPackPrintUrl(pack) {
-  const packSpec = {
+function packSpecOf(pack) {
+  return {
     v: 1,
     c: pack.string_count || pack.strings.length,
     s: pack.scale,
@@ -1177,11 +1223,16 @@ function buildPackPrintUrl(pack) {
     gt: pack.label_guitar || '',
     bn: pack.label_band || '',
   };
+}
+
+function buildPackPrintUrl(pack) {
+  const packSpec = packSpecOf(pack);
   // btoa expects Latin-1; pass through encodeURIComponent + escape to
   // handle any UTF-8 chars in tuning names safely.
   const json = JSON.stringify(packSpec);
   const b64 = btoa(unescape(encodeURIComponent(json)));
-  return `${TOOL_URL}?print=${encodeURIComponent(b64)}`;
+  const code = packCodeOf(pack);  // so a re-print carries the same QR
+  return `${TOOL_URL}?print=${encodeURIComponent(b64)}${code ? `&id=${code}` : ''}`;
 }
 
 // ---- Add a built string pack to an Airtable Guitar Job (/add-to-job) ----
@@ -1563,6 +1614,7 @@ async function handleAddToJob(request, env, origin) {
   if (pack.imageDataUrl) fields[AT_F.image] = []; // clear, re-upload below
   // Print link: best effort, never blocks the save.
   try { fields[AT_F.print] = buildPackPrintUrl(pack); } catch (_) {}
+  await filePackCode(pack, env);
   let jobRec;
   try {
     const r = await fetch(`https://api.airtable.com/v0/${AT_BASE}/${AT_JOBS}/${job}`, {
