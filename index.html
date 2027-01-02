@@ -2648,11 +2648,11 @@ function goToCheckout(url, onNewTab) {
 // 2 MB and the full 1395 px canvas can be bigger than that, so step the size
 // down until it fits comfortably. Returns '' if the canvas can't be read,
 // and the order then goes through without a picture, as before.
-function labelImageForOrder() {
+function labelImageForOrder(sizes = [800, 600, 450]) {
   try {
     const src = document.getElementById('label-canvas');
     if (!src || !src.width || !src.height) return '';
-    for (const size of [800, 600, 450]) {
+    for (const size of sizes) {
       const c = document.createElement('canvas');
       c.width = size;
       c.height = Math.round(size * src.height / src.width);
@@ -2678,16 +2678,15 @@ async function submitDraftOrder() {
 
   // Packs already in the cart check out together with this one. The cart is
   // only emptied once Shopify has the order, so a failed try changes nothing.
-  // (Cart packs added earlier carry no label picture, only this one does.)
   let payload = { pack: orderImage ? { ...packForWire, imageDataUrl: orderImage } : packForWire, quantity: qty };
   let usedCart = false;
   if (CART_ENABLED && loadCart().length) {
-    const all = cartWithPack(loadCart(), packForWire, qty, '');
+    const all = cartWithPack(loadCart(), packForWire, qty, '', orderImage);
     if (!all) {
       showBuyModalError(`Your cart already has ${CART_MAX_PACKS} different packs, which is the most one order can hold. Check out the cart first.`);
       return;
     }
-    payload = { packs: all.map(i => ({ pack: i.pack, quantity: i.qty })) };
+    payload = cartPayload(all);
     usedCart = true;
   }
 
@@ -2818,13 +2817,12 @@ function loadCart() {
 
 function saveCart(items) {
   cartMem = items;
-  try {
-    localStorage.setItem(CART_KEY, JSON.stringify(items));
-    cartStorageOk = true;
-  } catch (_) {
-    // Storage full or blocked: keep the cart in memory for this visit.
-    cartStorageOk = false;
-  }
+  // Label pictures are the big part. If a large cart doesn't fit with them, save
+  // it without: the order still goes through, its jobs just get no picture.
+  cartStorageOk = [items, items.map(i => ({ ...i, image: '' }))].some(list => {
+    try { localStorage.setItem(CART_KEY, JSON.stringify(list)); return true; } catch (_) { return false; }
+  });
+  // Storage blocked: the cart stays in memory for this visit.
   renderCartBar();
 }
 
@@ -2841,15 +2839,23 @@ function cartPackKey(pack) {
     pack.label_name, pack.label_guitar, pack.label_band]);
 }
 
+// What the Worker gets: every pack with its label picture, which it puts on the
+// pack's job in Airtable, same as a single-pack order.
+function cartPayload(items) {
+  return { packs: items.map(i => ({
+    pack: i.image ? { ...i.pack, imageDataUrl: i.image } : i.pack, quantity: i.qty })) };
+}
+
 // Returns a new list with the pack merged in, or null if the cart is full.
-function cartWithPack(items, pack, qty, thumb) {
+// thumb is for the cart list, image is the label picture for the order.
+function cartWithPack(items, pack, qty, thumb, image) {
   const key = cartPackKey(pack);
   const next = items.map(i => ({ ...i }));
   const hit = next.find(i => i.key === key);
   if (hit) { hit.qty = Math.min(20, hit.qty + qty); return next; }
   if (next.length >= CART_MAX_PACKS) return null;
   next.push({ id: 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7),
-    key, pack, qty, thumb: thumb || '', added: Date.now() });
+    key, pack, qty, thumb: thumb || '', image: image || '', added: Date.now() });
   return next;
 }
 
@@ -2884,7 +2890,7 @@ function addCurrentPackToCart() {
   if (!CART_ENABLED || !buyModalState || buyModalState.submitting) return;
   const { snapshot, qty } = buyModalState;
   const { imageDataUrl, ...packForWire } = snapshot;
-  const next = cartWithPack(loadCart(), packForWire, qty, makeCartThumb());
+  const next = cartWithPack(loadCart(), packForWire, qty, makeCartThumb(), labelImageForOrder([600, 450]));
   if (!next) {
     showBuyModalError(`Your cart already has ${CART_MAX_PACKS} different packs, which is the most one order can hold. Check out, then start another order.`);
     return;
@@ -2994,7 +3000,7 @@ async function submitCartOrder() {
   if (!items.length) return;
   hideCartModalError();
   setCartSubmitting(true);
-  const result = await postDraftOrder({ packs: items.map(i => ({ pack: i.pack, quantity: i.qty })) });
+  const result = await postDraftOrder(cartPayload(items));
   if (result.errorHtml) {
     setCartSubmitting(false);
     showCartModalError(result.errorHtml);
