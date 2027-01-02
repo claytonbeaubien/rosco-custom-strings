@@ -144,7 +144,7 @@ export default {
       return preflightResponse(origin);
     }
 
-    // Public re-order short link: GET /r/<JOB#> (e.g. /r/J270). Hit directly by
+    // Public re-order short link: GET /r/<JOB#> (e.g. /r/J270, or /r/S321 for a string sale). Hit directly by
     // the service-report button + QR, so there's no Origin header and it's a GET -
     // it must answer before the origin allowlist and POST-only guards below. It
     // never returns job data in the body; it only 302-redirects to the calculator.
@@ -157,7 +157,7 @@ export default {
     if (request.method === 'GET' && path.startsWith('/r/')) {
       // /r/<JOB#>/guitar.jpg and /r/<JOB#>/pack.jpg serve that job's photos for
       // the reminder emails (Airtable attachment links expire, these do not).
-      const img = path.match(/^\/r\/(J\d{1,5})\/(guitar|pack)\.jpg$/);
+      const img = path.match(/^\/r\/([JS]\d{1,5})\/(guitar|pack)\.jpg$/);
       if (img) return handleReorderImage(img[1], img[2], env);
       return handleReorderRedirect(path, env);
     }
@@ -352,15 +352,15 @@ async function handleScaleLookup(request, env, origin) {
 const TOOL_URL = 'https://strings.roscoguitars.com/';
 
 // Guitar Jobs field IDs read for the re-order link. Scale Length / Tuning /
-// Tuning Notes are lookups (come back as arrays); Installed Gauges + Client
-// Name Text are single values - firstVal() copes with both. (AT_BASE / AT_JOBS
+// Tuning Notes are lookups (come back as arrays); Installed Gauges + Pack Label
+// Link are single values - firstVal() copes with both. (AT_BASE / AT_JOBS
 // are defined with the /add-to-job handler below.)
 const REORDER_FIELDS = {
   scale:  'fldqj7ZKl5igyWJ0v',  // Scale Length (lookup -> select name, e.g. "26.5")
   tuning: 'fldjVm1n1X2Q1g75T',  // Tuning (lookup of a LINK -> Tunings record id(s))
   notes:  'fldqh9LE4cmPHnClj',  // Tuning Notes (lookup, per-string pitches)
   gauges: 'fldZlrKMP1zomQaIn',  // Installed Gauges (text, low -> high)
-  client: 'fldpNjRpViEDn0d5U',  // Client Name Text (formula, first-name source)
+  print:  'fld7CgZkzxsL0M6st',  // Pack Label Link (holds the whole pack; all a string sale has)
 };
 // The Tuning lookup returns the linked Tunings record id, not its name, so we
 // resolve the id to the tuning's Name ("B Standard - 7" - count suffix included,
@@ -372,7 +372,7 @@ async function handleReorderRedirect(path, env) {
   const bare = () => redirect(TOOL_URL);  // job missing / no gauges -> plain tool
   let jobNum;
   try { jobNum = decodeURIComponent(path.slice(3)).trim(); } catch { return bare(); }
-  if (!/^J\d{1,5}$/.test(jobNum)) return bare();   // validate the job number
+  if (!/^[JS]\d{1,5}$/.test(jobNum)) return bare();   // J = service job, S = string sale
   if (!env.AIRTABLE_TOKEN) return bare();
 
   // Look the job up by Job #. returnFieldsByFieldId so we read by the stable
@@ -396,6 +396,15 @@ async function handleReorderRedirect(path, env) {
   const f = rec.fields || {};
   const firstVal = (v) => (Array.isArray(v) ? v[0] : v);
   const str = (v) => { const x = firstVal(v); return x == null ? '' : String(x).trim(); };
+
+  // A string sale usually has no guitar, so its scale and tuning come from the
+  // pack saved in its label link.
+  if (jobNum[0] === 'S') {
+    const params = saleReorderParams(f);
+    if (params) return redirect(`${TOOL_URL}?ref=${jobNum}&${params}`);
+    // Gauges alone would open the tool's default pack under this sale's number.
+    if (!str(f[REORDER_FIELDS.scale]) && !firstVal(f[REORDER_FIELDS.tuning])) return bare();
+  }
 
   const g = str(f[REORDER_FIELDS.gauges]);
   if (!g) return bare();  // no installed gauges -> nothing to re-order
@@ -425,9 +434,28 @@ async function handleReorderRedirect(path, env) {
   if (tn) parts.push(`tn=${encodeURIComponent(tn)}`);
   push('nt', f[REORDER_FIELDS.notes]);
   push('g',  f[REORDER_FIELDS.gauges]);
-  push('cl', f[REORDER_FIELDS.client]);
+  // No client name: job numbers are easy to guess (Clayton, 2027-01-02). The
+  // label takes the name from the paid order instead (Make adds it as &cl=).
 
   return redirect(`${TOOL_URL}?${parts.join('&')}`);
+}
+
+// The pack on a string sale as tool URL params, or '' when its label link is
+// missing or no longer matches the strings on the sale. Never the client's name.
+function saleReorderParams(f) {
+  const saved = savedPackOf(f);
+  const spec = saved && saved.spec;
+  if (!spec || !spec.s) return '';
+  const low = [...spec.st].sort((a, b) => b.n - a.n);
+  const params = {
+    sc: spec.s,
+    tn: spec.t ? `${spec.t} - ${low.length}` : '',
+    nt: low.map((s) => String(s.no || '').replace(/\d+$/, '')).join(' '),
+    g: low.map((s) => s.g).join(' '),
+    gt: oneLine(spec.gt),
+  };
+  return Object.entries(params).filter(([, v]) => v)
+    .map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('&');
 }
 
 // ---- Job photos for emails (/r/<JOB#>/guitar.jpg, /r/<JOB#>/pack.jpg) ----
