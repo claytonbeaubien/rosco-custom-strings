@@ -1628,7 +1628,7 @@ const PILL_X5 = [539,702,865,1028,1191];
 const PILL_X6 = [376,549,720,894,1073,1246];
 const PILL_X7 = [376,530,684,838,992,1146,1300];
 const PILL_X8 = [336,470,604,738,872,1006,1140,1275];
-const QR_X = 20, QR_Y = 1215, QR_SZ = 150;
+const QR_X = 13, QR_Y = 1197, QR_SZ = 174, QR_PAD = 7;  // 174 = 29 squares x 6 px, so it prints crisp
 
 // ════════════════════════════════════════════
 // BACKGROUND IMAGES (base64 embedded)
@@ -1661,17 +1661,45 @@ function preloadBgs() {
 // ════════════════════════════════════════════
 // QR CODE
 // ════════════════════════════════════════════
-let qrCanvas = null;
+// The label's QR opens this exact pack again. Each pack gets a code made from
+// what is on the label, so the same pack always has the same code. The Worker
+// files the pack under it when it is bought or added to a job. A label opened
+// from its saved link keeps the code it was made with (&id=).
+const REORDER_LINK_BASE = 'https://go.roscoguitars.com/r/';
+const PRINT_PARAMS = (() => { const p = new URLSearchParams(location.search); return p.get('print') ? p : null; })();
+function packCode() {
+  if (PRINT_PARAMS) return /^[a-z0-9]{10}$/.test(PRINT_PARAMS.get('id') || '') ? PRINT_PARAMS.get('id') : '';
+  if (!currentPack) return '';
+  const val = id => (document.getElementById(id)?.value || '').trim();
+  const text = JSON.stringify([stringCount, refScale(), val('tuning-name-input') || detectTuningName(),
+    currentPack.strings.map(s => [s.string_num, s.note, String(s.gauge), s.type || '']),
+    val('name-input'), val('band-input'), val('band2-input')]);
+  // cyrb53, a small public-domain string hash.
+  let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36).padStart(10, '0').slice(-10);
+}
+let qrCanvas = null, qrText = '';
 function buildQR() {
+  const code = packCode();
+  const text = code ? REORDER_LINK_BASE + code : 'https://roscoguitars.com/builder';
+  if (qrCanvas && text === qrText) return;
+  qrText = text;
   const holder = document.getElementById('qr-holder');
   holder.innerHTML = '';
   if (typeof QRCode === 'undefined') return;
   try {
     new QRCode(holder, {
-      text: 'https://roscoguitars.com/builder',
-      width: 150, height: 150,
+      text,
+      width: 580, height: 580,
       colorDark: '#000000', colorLight: '#ffffff',
-      correctLevel: QRCode.CorrectLevel.H
+      correctLevel: QRCode.CorrectLevel.M
     });
     qrCanvas = holder.querySelector('canvas');
   } catch(e) { qrCanvas = null; }
@@ -1787,6 +1815,7 @@ function snapshotPackForCheckout() {
     scale,
     string_count: stringCount,
     strings,
+    pack_code: packCode(),
     label_name: labelName,
     label_guitar: labelGuitar,
     label_band: labelBand,
@@ -2351,6 +2380,7 @@ function snapshotPackForJob(){
   // Label-info text rides along so the job's Pack Label Link reprints the banner as built.
   const lbl = id => (document.getElementById(id)?.value || '').trim();
   return { tuning: tuningDisplay, scale, string_count: stringCount, instrument: isBassInstrument() ? 'bass' : 'guitar', strings, price: calcPackTotal().total, imageDataUrl,
+    pack_code: packCode(),
     label_name: lbl('name-input'), label_guitar: lbl('band-input'), label_band: lbl('band2-input') };
 }
 function onAddToJobClick(){
@@ -3892,8 +3922,21 @@ function renderLabel() {
   });
 
   // ── QR CODE ──
+  buildQR();
   if (qrCanvas) {
+    ctx.save();
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(QR_X - QR_PAD, QR_Y - QR_PAD, QR_SZ + QR_PAD * 2, QR_SZ + QR_PAD * 2);
+    ctx.imageSmoothingEnabled = false;
     ctx.drawImage(qrCanvas, QR_X, QR_Y, QR_SZ, QR_SZ);
+    if (qrText.startsWith(REORDER_LINK_BASE)) {
+      ctx.fillStyle = '#111111';
+      ctx.font = "50px 'Barlow Condensed'";
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('SCAN TO RE-ORDER', QR_X + QR_SZ + QR_PAD + 20, 1278);
+    }
+    ctx.restore();
   }
 }
 
